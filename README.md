@@ -167,6 +167,31 @@ The C API is designed to be ABI-stable, so most minor updates only need steps 1�
 
 See `src/slic3r_c_api.h` for full documentation.
 
+## Security notes (untrusted input)
+
+Risk decisions from the 2026-11-13 external review (triaged at `5ca414b`):
+
+- **Per-layer custom G-code passes through by design (accepted risk).**
+  `strip_user_content()` clears config-level custom-G-code keys, but the
+  model-level channel (`Metadata/custom_gcode_per_layer.xml` in the 3MF) is
+  deliberately preserved: height-range colour change — a product feature —
+  rides the same storage, and the TOOL_HEIGHT_OUTSIDE attribution pipeline
+  (Case 37) depends on it. If the engine is fed untrusted uploads, the
+  cloud front end MUST strip or whitelist per-layer custom G-code before
+  slicing; the engine does not do it.
+- **Thumbnail decode is pixel-budgeted** (`SliceEngineGeometry.cpp`): PNG
+  files are rejected before decode when IHDR dimensions exceed 4096 per
+  axis / 4M pixels per image / 16M pixels cumulative per run — a compressed
+  bomb that passes the 4 MB file-size guard cannot amplify into
+  hundred-MB decode buffers.
+- **Timeout is plate-granular by design**: `--timeout` is checked at plate
+  boundaries only; a single pathological plate runs to completion. Cloud
+  workers must enforce a total wall-clock limit externally (watchdog).
+- **The per-task temp dir is RAII-owned** (`TaskTempDirGuard`): created
+  only after caller params validate, removed on every exit path.
+- Output path collision checking is not atomic (check-then-write): callers
+  running concurrent tasks must give each task its own output directory.
+
 ## Build modes
 
 This project has a **single build mode: ORCA_STATIC** — a single static

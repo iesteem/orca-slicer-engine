@@ -220,18 +220,21 @@ SLIC3R_API int slic3r_slice(slic3r_ctx_t* ctx, const char* input_3mf, const char
         cfg.output_base = output_base;
         cfg.cancel_file = ""; // could be passed via params_json
 
-        // Auto-generate temp directory (same as original main.cpp)
-        auto unique_dir =
-            boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("orca_slice_%%%%-%%%%-%%%%-%%%%");
-        boost::filesystem::create_directories(unique_dir);
-        cfg.temp_dir = unique_dir.string();
-
+        // Validate caller params BEFORE creating any filesystem state (R04,
+        // 2026-11-13 review): the old order created the task temp dir first
+        // and leaked it on this early return.
         std::string params_err;
         if (!parse_params(params_json, cfg, params_err))
         {
             set_error(ctx, "Failed to parse params JSON: " + params_err);
             return SLIC3R_ERR_ARGS;
         }
+
+        // Per-task temp dir, RAII-owned for the whole call: removed on every
+        // exit path below (early return, exception unwind, success). Shares
+        // the ORCA_KEEP_FAILED_GCODE forensics hatch with TempFileGuard.
+        TaskTempDirGuard task_dir;
+        cfg.temp_dir = task_dir.path().string();
 
         // Wire the programmatic cancel flag so slic3r_cancel() takes effect
         // inside the slicing loop (not just the cancel_file watchdog).

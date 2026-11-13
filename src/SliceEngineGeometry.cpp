@@ -12,6 +12,7 @@
 #include "libslic3r/PNGReadWrite.hpp"
 #include <boost/log/trivial.hpp>
 #include <algorithm>
+#include <cstdint>
 #include <cmath>
 #include <fstream>
 // Direct uses below (IWYU): boost::filesystem / system / uintmax_t; Slic3r::png
@@ -27,7 +28,7 @@ using namespace Slic3r;
 // are defined further down but declared here because call sites in member
 // functions appear before their definitions.
 // ----------------------------------------------------------------------------
-static void decode_one_plate_thumbnail(Slic3r::PlateData& pd);
+static void decode_one_plate_thumbnail(Slic3r::PlateData& pd, uint64_t& cumulative_pixels);
 
 void SliceEngine::bake_instance_z_into_mesh()
 {
@@ -348,10 +349,14 @@ void SliceEngine::decode_plate_thumbnails()
     // convention treats thumbnail decode as best-effort: a missing thumbnail
     // is acceptable, an uncaught exception is not (Snapmaker no-throw policy).
     BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: enter, plate_count=" << m_plate_data.size();
+    // Cumulative decoded-pixel budget across all plates of this run (R02):
+    // a malicious 3MF may carry one bomb thumbnail per plate, so a per-image
+    // cap alone does not bound total decode memory.
+    uint64_t cumulative_pixels = 0;
     try
     {
         for (auto& pd : m_plate_data)
-            decode_one_plate_thumbnail(*pd);
+            decode_one_plate_thumbnail(*pd, cumulative_pixels);
     }
     catch (const std::exception& e)
     {
@@ -366,7 +371,7 @@ void SliceEngine::decode_plate_thumbnails()
     }
 }
 
-static void decode_one_plate_thumbnail(PlateData& pd)
+static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixels)
 {
     // PNG file signature (PNG spec section 5.2, first 8 bytes are fixed).
     static constexpr unsigned char PNG_SIGNATURE[] =
@@ -462,6 +467,63 @@ static void decode_one_plate_thumbnail(PlateData& pd)
                                 << ", bad PNG magic";
         return;
     }
+
+    // Guard 5.5: IHDR pixel budget BEFORE decode (R02, 2026-11-13 review).
+    // The 4 MB file-size cap above does NOT bound decode memory: a valid
+    // flat-colour PNG of 8192x8192 compresses to ~191 KB, passes the size
+    // guard, then decodes to ~448 MB of buffers (RGB decode + RGBA copy in
+    // plate_thumbnail.set). Thumbnails are display assets (U1 renders
+    // 300x300, measured ~30 KB) — a file exceeding these budgets is not a
+    // legitimate thumbnail, it is a decompression bomb.
+    //
+    // Budgets: per-axis 4096 px, 4M pixels per image (~16 MB RGBA), 16M
+    // pixels cumulative per run across all plates. Legit thumbnails
+    // (<=600x600 = 0.36M px) clear the per-image budget with ~11x headroom.
+    //
+    // PNG layout (spec s5.3): 8-byte signature, then the FIRST chunk must be
+    // IHDR — 4-byte big-endian length (== 13) at [8..11], type "IHDR" at
+    // [12..15], width big-endian at [16..19], height at [20..23]. Checking
+    // length+type before reading the fields guarantees the offsets hold a
+    // real IHDR rather than attacker-chosen bytes.
+    static constexpr uint32_t MAX_PNG_DIM               = 4096;
+    static constexpr uint64_t MAX_PNG_PIXELS_PER_IMAGE  = 4ull * 1024ull * 1024ull;
+    static constexpr uint64_t MAX_PNG_PIXELS_PER_RUN    = 16ull * 1024ull * 1024ull;
+
+    if (sz < 24) {
+        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+                                << ", too small for IHDR";
+        return;
+    }
+    const auto be32 = [&file_bytes](size_t off) -> uint32_t {
+        return (uint32_t(file_bytes[off]) << 24) | (uint32_t(file_bytes[off + 1]) << 16) |
+               (uint32_t(file_bytes[off + 2]) << 8) | uint32_t(file_bytes[off + 3]);
+    };
+    const uint32_t ihdr_len = be32(8);
+    const bool is_ihdr = file_bytes[12] == 'I' && file_bytes[13] == 'H' &&
+                         file_bytes[14] == 'D' && file_bytes[15] == 'R';
+    if (ihdr_len != 13 || !is_ihdr) {
+        BOOST_LOG_TRIVIAL(warning) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+                                   << ", first chunk is not IHDR";
+        return;
+    }
+    const uint32_t w = be32(16);
+    const uint32_t h = be32(20);
+    const uint64_t pixels = uint64_t(w) * uint64_t(h);
+    if (w == 0 || h == 0 || w > MAX_PNG_DIM || h > MAX_PNG_DIM ||
+        pixels > MAX_PNG_PIXELS_PER_IMAGE) {
+        BOOST_LOG_TRIVIAL(warning) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+                                   << ", dimensions " << w << "x" << h
+                                   << " exceed per-image budget";
+        return;
+    }
+    if (cumulative_pixels + pixels > MAX_PNG_PIXELS_PER_RUN) {
+        BOOST_LOG_TRIVIAL(warning) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+                                   << ", dimensions " << w << "x" << h
+                                   << " exceed cumulative run budget ("
+                                   << cumulative_pixels << " px already decoded)";
+        return;
+    }
+    cumulative_pixels += pixels;
 
     // Guard 6: PNG decode.
     Slic3r::png::ReadBuf buf{file_bytes.data(), file_bytes.size()};

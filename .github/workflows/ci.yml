@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "feature/**"]
+    # "feature-*" (bare) added 2026-11-13: "feature/**" requires a slash, so
+    # branch feature-2.2.1 never matched and pushes skipped CI entirely.
+    branches: [main, master, "feature/**", "feature-*"]
   pull_request:
     branches: [main, master]
 
