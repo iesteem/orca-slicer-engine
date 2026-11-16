@@ -1025,9 +1025,7 @@ TEST_CASE("capi: JSON report schema field names (anti-drift for header doc)", "[
 
     SECTION("plate objects")
     {
-        // plates[].id = 盘号 (renamed from plate_id); distinct number space
-        // from filaments[].id below (耗材槽号)
-        CHECK(j["plates"][0]["id"].get<int>() == 1); // 0-based slot 0 => 1
+        CHECK(j["plates"][0]["plate_id"].get<int>() == 1); // 0-based slot 0 => 1
         CHECK(j["plates"][0]["success"].get<bool>() == false);
         // failed plate: no stats block, but its issues are attached
         CHECK_FALSE(j["plates"][0].contains("print_time_seconds"));
@@ -1035,7 +1033,7 @@ TEST_CASE("capi: JSON report schema field names (anti-drift for header doc)", "[
         // plate-scoped issue plate_id is shifted to 1-based
         CHECK(j["plates"][0]["issues"][0]["plate_id"].get<int>() == 1);
 
-        CHECK(j["plates"][1]["id"].get<int>() == 2);
+        CHECK(j["plates"][1]["plate_id"].get<int>() == 2);
         CHECK(j["plates"][1]["filaments"][0]["id"].get<int>() == 1); // 0-based slot => 1
         for (const char* k : {"print_time_seconds", "print_time_formatted", "total_weight_g",
                               "filaments", "model_thumbnail", "long_retraction_when_cut",
