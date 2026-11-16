@@ -54,11 +54,24 @@ struct slic3r_ctx_s
 // Helpers
 // ====================================================================
 
-static void set_error(slic3r_ctx_t* ctx, const std::string& msg)
+// Nothrow error reporting (harness cpp-exception-safety, Item 4/8/9):
+// set_error runs inside the API-boundary catch handlers. If this logging
+// threw — e.g. a broken file sink, observed 2026-11-16 as a double-throw
+// during exception handling → std::terminate → exit 134 — the process would
+// abort before the exit code is ever returned. Logging failures fall back to
+// raw stderr (cannot throw); the fallback is traced, never silent.
+static void set_error(slic3r_ctx_t* ctx, const std::string& msg) noexcept
 {
-    if (ctx)
-        ctx->last_error = msg;
-    BOOST_LOG_TRIVIAL(error) << msg;
+    try
+    {
+        if (ctx)
+            ctx->last_error = msg; // string assignment may throw bad_alloc
+        BOOST_LOG_TRIVIAL(error) << msg;
+    }
+    catch (...)
+    {
+        std::fprintf(stderr, "[error] %s\n", msg.c_str());
+    }
 }
 
 // Parse CLI params JSON into EngineConfig. On rejection, err_out carries a

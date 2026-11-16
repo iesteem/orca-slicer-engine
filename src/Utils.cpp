@@ -235,6 +235,37 @@ void add_log_file_sink(const std::string& file_path, unsigned int level)
         s_previous_file_sink.reset();
     }
 
+    // Pre-flight writability probe (2026-11-16, rc=134 defect): boost.log's
+    // text_file_backend lazily creates parent dirs and opens the file on the
+    // FIRST consumed record, and THROWS boost::filesystem::filesystem_error
+    // from consume() when that fails (e.g. read-only parent). That throw
+    // escapes through every BOOST_LOG_TRIVIAL call site into unrelated domain
+    // catch handlers — observed as misdiagnosed rc=3 load errors, and as
+    // std::terminate (exit 134) when set_error()'s own logging rethrew inside
+    // the API-boundary catch handler. Probe with the same operations the
+    // backend would perform; on failure skip the file sink and degrade to
+    // console-only logging so the real failure (e.g. unwritable output dir)
+    // surfaces later with its honest exit code instead of an abort.
+    {
+        boost::system::error_code ec;
+        const boost::filesystem::path log_parent =
+            boost::filesystem::path(file_path).parent_path();
+        if (!log_parent.empty() && !boost::filesystem::exists(log_parent))
+            boost::filesystem::create_directories(log_parent, ec); // ec overload: never throws
+        if (std::FILE* probe = std::fopen(file_path.c_str(), "a"))
+        {
+            std::fclose(probe); // backend re-opens in append mode
+        }
+        else
+        {
+            std::fprintf(stderr,
+                         "[warning] log file not writable: %s — continuing with "
+                         "console-only logging\n",
+                         file_path.c_str());
+            return;
+        }
+    }
+
     s_previous_file_sink = logging::add_file_log(
         keywords::file_name = file_path,
         // Without auto_flush the backend buffers records; a size snapshot

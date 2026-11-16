@@ -275,6 +275,44 @@ TEST_CASE("CLI: unknown option rejected with exit 1 (no silent ignore)", "[integ
 // e2e Case 7 pins rc=6 suppression). End-to-end plumbing: main.c flag →
 // params key keep_failed_gcode3mf → EngineConfig → finalize_output gate.
 // ============================================================================
+// ============================================================================
+// Unwritable output directory (2026-11-16, rc=134 defect). Vector: a regular
+// FILE sitting where the output DIRECTORY would go — ENOTDIR fails for every
+// uid, so the test stays valid even when the suite runs as root (a chmod-555
+// vector would not). Pre-fix chain: boost.log's file backend threw
+// filesystem_error from consume() on every record (log file under the
+// blocking file), which (a) was miscaught by domain handlers as a 3MF load
+// error and (b) rethrew inside set_error() during API-boundary exception
+// handling → std::terminate → exit 134 with no JSON. Post-fix: the log sink
+// is probe-validated and degrades to console-only, slicing completes, and the
+// packaging failure surfaces honestly as rc=5 PACKAGE_EXPORT_ERROR. A second
+// guard (finalize sweep) keeps that 5 from being ratcheted to 6.
+// ============================================================================
+TEST_CASE("CLI: unwritable output dir exits 5, not abort 134", "[integration][cli][export-error]")
+{
+    const std::string blocker = "/tmp/orca_cli_blockdir"; // regular FILE, not a dir
+    rm(blocker);
+    rm(blocker + "/out.gcode.3mf");
+    rm(blocker + "/out.json");
+    rm(blocker + "/out.log");
+    { std::ofstream f(blocker); } // create empty regular file as the path blocker
+
+    CliResult r = run_cli(std::string("\"" ORCA_TEST_FIXTURE "\" -r \"") + ORCA_TEST_RESOURCES_ROOT
+                          + "\" -o " + blocker + "/out");
+
+    INFO(r.out);
+    REQUIRE(r.exited);
+    // Honest export-failure exit — never a signal death (pre-fix: 134/SIGABRT)
+    REQUIRE(r.exit_code == 5);
+    REQUIRE(r.out.find("terminate called") == std::string::npos);
+    REQUIRE(r.out.find("PACKAGE_EXPORT_ERROR") != std::string::npos);
+    // Log path rejected up front, engine continued on console-only logging
+    REQUIRE(r.out.find("log file not writable") != std::string::npos);
+
+    rm(blocker);
+    rm("/tmp/orca_cli_capture.txt");
+}
+
 TEST_CASE("CLI: --keep-failed-gcode3mf keeps rc-7 artifact, verdict unchanged", "[integration][cli][debug]")
 {
     rm("/tmp/orca_cli_keep.gcode.3mf"); // pre-clean: stale artifacts must not satisfy assertions
