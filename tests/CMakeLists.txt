@@ -109,6 +109,7 @@ if(ORCA_STATIC)
         test_gcode_security.cpp
         test_filament_count.cpp
         test_unsupported.cpp
+        test_need_support_on.cpp
         test_accuracy.cpp
         test_high_flow.cpp
         test_filament_is_support.cpp

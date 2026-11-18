@@ -1302,8 +1302,11 @@ void SliceEngine::restore_brim_width_echo(const std::string& gcode_path)
 void SliceEngine::collect_print_warnings(int plate_id, Print& print, PlateSliceResult& result)
 {
     // message_id-aware grading. Desktop CLI treats EmptyGcodeLayers and
-    // GcodeOverlap as CLI_SLICING_ERROR (hard exit). The cloud engine flags the
-    // plate but continues processing remaining plates.
+    // GcodeOverlap as CLI_SLICING_ERROR (hard exit); NeedSupportOn (floating
+    // regions / floating cantilever / large overhangs) is escalated by the
+    // cloud engine as an unprintable-delivery error (2026-11-18): the gcode
+    // is complete but will fail to print. The engine flags the plate but
+    // continues processing remaining plates.
     auto grade_warning = [&](const PrintStateBase::Warning& w)
     {
         if (!w.current)
@@ -1313,6 +1316,21 @@ void SliceEngine::collect_print_warnings(int plate_id, Print& print, PlateSliceR
         {
             result.issues.push_back(make_error(plate_id, "PRINT_EMPTY_GCODE_LAYERS",
                                                "Empty G-code layers detected: " + w.message));
+            m_any_error = true;
+            set_error_type(EXIT_POSTPROCESS_ERROR);
+        }
+        else if (msg_type == PrintStateBase::SlicingNeedSupportOn)
+        {
+            // Fired by PrintObject::generate_support_material only when
+            // effective support is OFF (has_support()==false; the engine
+            // never sets no_check), so the warning itself already encodes
+            // "floating geometry AND no support at slice time". Note the
+            // effective value is post-substitution: a 3MF may declare
+            // enable_support=1 yet be sliced without support unless the key
+            // was recorded as a user override in
+            // different_settings_to_system[0] (A/B verified 2026-11-18).
+            result.issues.push_back(make_error(plate_id, "PRINT_NEED_SUPPORT_ON",
+                                               "Support required but not enabled: " + w.message));
             m_any_error = true;
             set_error_type(EXIT_POSTPROCESS_ERROR);
         }
