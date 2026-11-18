@@ -1367,3 +1367,66 @@ TEST_CASE("Tool-height outside via custom G-code: unattributable, single issue",
     }
     REQUIRE(height_issues == 1);
 }
+
+// ============================================================================
+// Case 38 — 32-extruder tool-ordering DP overflow guard (2026-11-16).
+// Production context: a U1 palette model declaring 32 filament slots
+// (32 sample pucks, one color each) crashed the 2.2.1 delivery with SIGSEGV
+// during Print::_make_wipe_tower. Root cause (fork ToolOrdering.cpp,
+// solve_extruder_order, inherited from the BS 1.9 import): the Hamilton-path
+// DP allocates 2^n x n tables and at n == 32 the table-size expression
+// `1 << all_extruders.size()` is undefined behavior — on x86 the shl masks
+// the shift count to 0, the tables silently shrink to a single row, and the
+// very next line `cache[1][0] = 0.` writes through a heap-garbage vector
+// header (faulting write to 0x21/0x31 depending on heap state, hence
+// run-to-run-varying crash sites). n in 17..31 is equally broken: the 2^31-
+// row allocation explodes. Fix: cap the DP at n <= 16 (tables ~8.4 MB) and
+// return the natural (start-extruder-first) order above that.
+//
+// tool_ordering_32_extruders.3mf = the production file verbatim
+// (md5 dcf53772f7c069a4cd3adf1f46394cb8).
+//
+// Post-fix contract pinned here (stable under both repo resources 02.03.04
+// and delivery resources 02.03.06): the slice COMPLETES (no crash, the
+// regression this case guards) and reports the honest pre-existing P-08
+// family outcome instead — the 32-filament wipe tower pokes outside the
+// printable area because the engine does not clamp tower position
+// (wipe-tower-position-clamp-gap, decision pending). If that family is ever
+// fixed to clamp/relocate the tower, update the expectations below; the
+// invariant that must survive any such change is "no SIGSEGV + filament
+// count 32 reached the ordering path".
+// ============================================================================
+TEST_CASE("Tool-ordering DP overflow: 32-extruder palette model completes honestly", "[integration][slice][fail][toolordering]")
+{
+    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/tool_ordering_32_extruders.3mf", "tool_ordering_32");
+
+    // No crash IS the regression guard; everything below pins the honest
+    // failure shape (rc=7 keep-failed semantics: JSON failure, no published
+    // output_file even though a debug gcode.3mf may exist).
+    REQUIRE_FALSE(r->engine->stats().success);
+    REQUIRE(r->engine->exit_code() == 7);
+    REQUIRE(r->engine->stats().exit_code == 7);
+    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
+
+    REQUIRE(r->engine->stats().plates.size() == 1);
+    const auto& p = r->engine->stats().plates[0];
+    REQUIRE_FALSE(p.success);
+
+    // No runtime filament-count lock here: condemned plates serialize only
+    // plate_id/success/issues (filament_details stays default-empty by the
+    // failed-plate contract), so the 32-slot content lock is the fixture
+    // md5 in the header comment above.
+
+    int tower_issues = 0;
+    for (const auto& iss : p.issues)
+    {
+        if (iss.code == "TOOLPATH_OUTSIDE" && iss.level == IssueLevel::error)
+        {
+            ++tower_issues;
+            // Tower paths ride the erWipeTower attribution channel; one issue
+            // per plate is a contract invariant.
+            REQUIRE(iss.object_name == "wipe_tower");
+        }
+    }
+    REQUIRE(tower_issues == 1);
+}
