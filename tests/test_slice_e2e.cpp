@@ -747,30 +747,49 @@ TEST_CASE("Object-level speed override via different_settings_to_system: no find
 // P-08 fixture 2c242c10f0e4b521.3mf (wipe tower y=244.697 → tower top 271.21
 // past the 271 printable edge → exit 7), but re-saved through desktop Orca's
 // IMPORT path, which discards the stored wipe_tower_x/y and auto-places a
-// fresh tower (13/214.5). Locks in both halves of the P-08 contract:
-//   1. With an in-bounds tower position the very same model slices clean —
-//      exit 0, no TOOLPATH_OUTSIDE anywhere (the engine only ever rejected
-//      the data, never the geometry).
-//   2. The plate's toolpath_outside flag stays false end-to-end.
+// fresh tower (13/214.5). Locks in both halves:
+//   1. P-08 control half: with an in-bounds tower position the very same
+//      model stays free of TOOLPATH_OUTSIDE anywhere (the engine only ever
+//      rejected the data, never the geometry); the plate's
+//      toolpath_outside flag stays false end-to-end.
+//   2. Delivery-refusal half (contract change 2026-11-18,
+//      PRINT_NEED_SUPPORT_ON escalation): the model's FRAME REAR.stl and
+//      Toy Truck Olik.stl both carry floating cantilevers with effective
+//      support off (0.08mm preset substituted, no user override recorded in
+//      different_settings_to_system[0]) — previously a rc=0 delivery with a
+//      dismissable PRINT_WARNING, now honestly refused rc=7 with two
+//      per-object errors. This case doubles as the escalation's
+//      multi-object blast-radius pin.
 // See docs/precedents/wipe-tower-position-clamp.md (user-side workaround).
 // ============================================================================
-TEST_CASE("P-08 model re-saved via Orca import (regenerated tower) slices clean", "[integration][slice][ok][toolpath]")
+TEST_CASE("P-08 model re-saved via Orca import: in-bounds tower, refused for floating cantilevers", "[integration][slice][fail][toolpath][support]")
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/wipe_tower_import_regen_ok.3mf", "wipe_tower_regen_ok");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
-    REQUIRE_FALSE(r->engine->any_error());
+    // New delivery contract: refused, not delivered.
+    REQUIRE_FALSE(r->engine->stats().success);
+    REQUIRE(r->engine->exit_code() == 7);
+    REQUIRE(r->engine->any_error());
 
     REQUIRE(r->engine->stats().plates.size() == 1);
     const auto& p = r->engine->stats().plates[0];
-    REQUIRE(p.success);
-    REQUIRE_FALSE(p.toolpath_outside);
+    REQUIRE_FALSE(p.success);
 
+    // P-08 control half: the tower position was the only P-08 problem — with
+    // the regenerated in-bounds tower there is still no TOOLPATH_OUTSIDE.
+    REQUIRE_FALSE(p.toolpath_outside);
     REQUIRE_FALSE(has_global_issue(r->engine->stats(), "TOOLPATH_OUTSIDE", IssueLevel::error));
 
-    REQUIRE(boost::filesystem::exists(r->output_file));
-    REQUIRE(boost::filesystem::file_size(r->output_file) > 1000);
+    // Escalation half: exactly two per-object PRINT_NEED_SUPPORT_ON errors
+    // (FRAME REAR.stl and Toy Truck Olik.stl, both floating cantilever).
+    int need_support_errors = 0;
+    for (const auto& iss : p.issues)
+        if (iss.code == "PRINT_NEED_SUPPORT_ON" && iss.level == IssueLevel::error)
+            ++need_support_errors;
+    REQUIRE(need_support_errors == 2);
+
+    // Refused delivery: no packaged output.
+    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 }
 
 // ============================================================================
