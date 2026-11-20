@@ -79,6 +79,7 @@
 | cylinder_four_plate_mixed.3mf | 多盘混合成功/失败 |
 | wipe_tower_toolpath_outside.3mf | P-08 擦塔越界现象 |
 | wipe_tower_import_regen_ok.3mf | P-08 阳性对照：2c242c10f0e4b521 经 Orca「导入」重存（塔位 165/244.697→13/214.5 自动重生）→ exit 0 全成功。md5 `1fb1246b4f3d2aed4be0d58a70e17d58` |
+| wipe_tower_shrink_prime_overflow.3mf | WIPE_TOWER_SHRUNK 自动收缩（2026-11-18，md5 `f6f8d063b803cd90f5163480a25b4fa8`）：2c242c10f0e4b521.3mf 派生（python zip 重打包，仅 project_settings.config 两键：`prime_volume` 30→200、`wipe_tower_y` 244.697→220 留出收缩预算余量），深度向越界 ~7.5mm 且 prime 远高于下限 45 → 旋钮可动 → 收缩后 rc=0 + 恰一条 warning 级 WIPE_TOWER_SHRUNK（含 200→收敛值 回显）。对照：母件本身（全旋钮冻结在 15/100%/30，越界 0.21mm 属位置性）不可收缩，维持 rc=7，由 Case 9 继续锚定。制备配方：unzip 后改两键 rezip |
 
 ### 无 plate 元数据组（D1''' 合成盘行为，2026-09-24）
 

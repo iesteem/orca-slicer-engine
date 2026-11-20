@@ -39,7 +39,7 @@
 注意：几何缺陷检查（GEOM_*）历史上**全为 warning 不阻断**，
 `has_geom_error` 阻断分支是死代码（判例 P-12）。
 
-## Issue Code 全表（71 个，按域分组）
+## Issue Code 全表（73 个，按域分组）
 
 ### 输入/加载（→ exit 3）
 
@@ -100,11 +100,24 @@ SLICING_ERROR / SLICING_EXCEPTION / SLICING_FATAL_ERROR /
 SLICING_TIMEOUT / SLICING_CANCELLED / PRINT_EMPTY_GCODE_LAYERS /
 PRINT_GCODE_OVERLAP / WIPE_TOWER_TOOLCHANGE_ERROR / PRINT_WARNING(_CRITICAL)。
 
+`WIPE_TOWER_SHRUNK`（warning，不阻断，rc=0）：塔足迹深度向越界被自动收缩
+（2026-11-18，P-08 族治本）。发射点 apply_wipe_tower_shrink（切片后导出前，
+真实首层 corners 复测通过时）；消息含原始→收缩后键值（minimal_purge /
+prime_volume / extra_spacing）。注意级别必须是 warning：本引擎契约里
+serious_warning 计入 plate_has_error（assemble_plate_stats）→ rc=6，与
+"收缩后仍交付"的产品决策相悖。范围：仅深度向越界；近端 brim 下探、宽度向、
+旋转塔（corners() 与实际 gcode 变换 α≠0 分歧）、塔-对象 CONFLICT 不收缩，
+维持原 rc=7 路径。下限：minimal_purge ≥ 15 / prime_volume ≥ 45（原值低于
+默认时不放大）。收缩值经 print.config() 自然进入 gcode 回显与输出 3MF。
+
 ### 导出/后处理（→ exit 5 / 7）
 
 GCODE_EXPORT_ERROR / PACKAGE_EXPORT_ERROR（exit 5）；
 TOOLPATH_OUTSIDE / TOOL_HEIGHT_OUTSIDE / TOOLPATH_CONFLICT /
-SPIRAL_LIFT_NEAR_BOUNDARY（exit 7）。
+SPIRAL_LIFT_NEAR_BOUNDARY（exit 7）；
+PRINT_NEED_SUPPORT_ON（exit 7，2026-11-18：悬空几何 + 生效支撑关 →
+交付错误，collect_print_warnings 把 fork 的 SlicingNeedSupportOn 警告
+升级为 error；详见 test_need_support_on.cpp 头注）。
 
 ### 安全/其他
 
@@ -126,6 +139,7 @@ INTERNAL_FATAL（引擎内部缺陷，出现即 bug）。
 
 | 版本 | 变更 |
 |---|---|
+| 2.2.1 (2026-11-18 追加) | 新增 `WIPE_TOWER_SHRUNK`（warning，rc=0，塔深度向越界自动收缩，P-08 族治本）与 `PRINT_NEED_SUPPORT_ON`（error，exit 7，欠账补登记——code 于同日早些时候落地但未同步本表，违反契约规则 1，本次一并补上）。全表 71→73 |
 | 2.2.1 (2026-11-12) | rc=2 行修正为「保留未发射」：文档漂移对齐实测——缺文件落 rc=3 `LOAD_3MF_ERROR`（SliceEngine.cpp 加载 catch 折叠），决策不补发射点（方案 A：修文档而非加检查，B/C 已评估弃置）。行为零变更 |
 | 2.2.0 (2026-10-19 追加) | 退出码值与语义零变更；P-28 收窄"无 JSON 文件"场景语义注记（见顶部引注）：显式 json_output_path 下引擎执行过的失败（含 rc=3/6）均落盘报告文件 |
 | 2.2.0 (2026-10-10) | 新增 `NO_PLATES_PRODUCED`（error）、`PLATE_MEMBERSHIP_REBUILT`（tip）、`INSTANCE_NOT_ON_ANY_PLATE`（warning），新设"盘选择与归属"分组（P-19/P-23/P-24），全表 68→71；`PLATE_NOT_FOUND` 自"输入/加载（exit 3）"组移入该组并修正为 exit 6（文档分组修正，发射点行为未变）。本周期同含 P-19 语义：`NO_PRINTABLE_OBJECTS` 定级 warning 良性跳过、新增 `EMPTY_PLATE`、零产物兜底 exit 6 |

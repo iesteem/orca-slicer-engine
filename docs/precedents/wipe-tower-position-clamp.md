@@ -320,3 +320,36 @@ clamp + 索尼克亚线宽级亲吻量）已转产品侧，决策待产品；引
 与 3664 的关联见 preset-keys-backfill-masquerade.md 回执 4 节：塔体积/
 几何的有效配置链（ramming flag 生效、volume/flow 被流变键跳过挡住）在
 P-31 前后的变化正是这两例翻转与"残差减半"的共同背景。
+
+---
+
+## 2026-11-18 治本落地：深度向越界自动收缩（WIPE_TOWER_SHRUNK）
+
+上游触发：salamander 判例（`24169f953e1e5271.3mf`，memory
+`salamander-24169-tower-outside-preset-drift`）——`prime_volume`/
+`minimal_purge` 预设值漂移撑爆塔深，rc=7 与 rc=0 仅隔一个预设键值。
+用户拍板"预检/自动收缩"路线（替代悬置的 A/B/C 决策）：
+
+- **机制**：`apply_wipe_tower_shrink`（SliceEnginePlate.cpp，切片后导出前）
+  用 `Print::first_layer_wipe_tower_corners`（含 brim+锥底+旋转的**真实**
+  首层足迹——吸取 2026-09-09 禁用估算公式的教训）对照 printable_area；
+  仅深度向越界时收缩旋钮（extra_spacing→100% 优先，体积键后缩，割线法
+  学习体积-深度非线性响应，≤3 次重规划），旋钮仅失效 psWipeTower/
+  psSkirtBrim → **对象不重切**，重规划秒级。收敛后发 warning 级
+  `WIPE_TOWER_SHRUNK`（含原始→收缩值），rc=0 交付。
+- **范围边界（均维持 rc=7 现状）**：近端 brim 下探（索尼克 0.013mm 型）、
+  宽度向、旋转塔（corners() 与 append_tcr2 在 α≠0 时 rib_offset 加序分歧，
+  已知 2×rib_offset 判例）、塔-对象 CONFLICT（P-26/P-27 族另案）。
+- **下限**：minimal_purge ≥ 15 / prime_volume ≥ 45（上游默认；原值低于
+  默认时冻结不放大）。**后果**：P-08 母件 2c242c10f0e4b521 本身全旋钮
+  冻结（15/100%/30）且越界 0.21mm 属**位置性**（prime 需 ≤28.5 才塞得下，
+  低于任何下限）→ 该 fixture 行为**不变**，Case 9 期望维持 rc=7，作为
+  "不可收缩形态仍拦截"的锚。
+- **级别教训**：首版误用 serious_warning → assemble_plate_stats 把
+  serious_warning 计入 plate_has_error → rc=6。本引擎契约 serious_warning
+  =阻断级；"收缩后仍交付"必须 warning。测试已钉（test_wipe_tower_shrink.cpp）。
+- fixture：`wipe_tower_shrink_prime_overflow.3mf`（母件派生，prime 30→200、
+  塔位 y→220 留预算余量，越界 7.5mm 可收敛）；单测
+  test_wipe_tower_shrink_unit.cpp；契约登记 exit-codes.md（73 码）。
+- 未验证项：桌面端对拍（桌面无此路径，非 parity 功能）；SEMM+矩阵路径
+  的收缩仅按同因子缩放（无专项 fixture）。

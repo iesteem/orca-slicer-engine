@@ -636,6 +636,20 @@ private:
     // Reports progress via the status callback and checks for cancellation.
     bool run_slicing(int plate_id, Slic3r::Print& print);
 
+    // Wipe-tower footprint auto-shrink (WIPE_TOWER_SHRUNK, 2026-11-18). Runs
+    // between run_slicing and export_gcode: measures the real first-layer
+    // tower footprint (Print::first_layer_wipe_tower_corners — brim + cone
+    // base included) against the printable area; on a depth-direction
+    // overflow, scales the flush knobs (extra_spacing -> 100% first, then
+    // volumes floored at upstream defaults 15/45 mm3) and re-applies +
+    // re-processes the print (the touched keys invalidate only
+    // psWipeTower/psSkirtBrim, so objects are not re-sliced). Rotated towers,
+    // near-side brim dips, width overflow and CONFLICT are out of scope and
+    // keep their existing post-processing verdicts. Pushes one serious
+    // warning into result.issues on success; returns false only when the
+    // re-plan itself threw (plate fails with a slicing-stage error).
+    bool apply_wipe_tower_shrink(int plate_id, Slic3r::Print& print, PlateSliceResult& result);
+
     // Export sliced G-code to a temp file and run GCodeProcessor analysis.
     // On success, fills result.gcode_path and result.gcode_result.
     bool export_gcode(int plate_id, Slic3r::Print& print, PlateSliceResult& result);

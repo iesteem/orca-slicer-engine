@@ -22,6 +22,8 @@
 #   - ValidateClassify.hpp: classify_validate_exception() (from SliceEngine)
 #   - FlushVolumes.hpp:     normalize_flush_volumes() (from SliceEngine)
 #   - OutsideAttribution.hpp: OutsideAttributionCollector (from SliceEngine)
+#   - WipeTowerShrink.hpp:  check_tower_footprint() / plan_wipe_tower_shrink()
+#                           (WIPE_TOWER_SHRUNK auto-shrink planner)
 # Utils.cpp is the only .cpp linked (for format_time_hhmmss/generate_output_path);
 # the rest are header-only inline. gc-sections drops Utils.cpp's unused
 # libslic3r references so the test binary stays free of libslic3r.
@@ -37,6 +39,7 @@ add_executable(engine-tests
     test_validate_classify.cpp
     test_flush_volumes.cpp
     test_outside_attribution.cpp
+    test_wipe_tower_shrink_unit.cpp
 )
 
 # Utils.cpp also contains resize_thumbnail()/format_exception_context() which
@@ -110,6 +113,7 @@ if(ORCA_STATIC)
         test_filament_count.cpp
         test_unsupported.cpp
         test_need_support_on.cpp
+        test_wipe_tower_shrink.cpp
         test_accuracy.cpp
         test_high_flow.cpp
         test_filament_is_support.cpp

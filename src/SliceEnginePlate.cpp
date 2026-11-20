@@ -10,6 +10,7 @@
 #include "SlicingDeadline.hpp"
 #include "Utils.hpp"
 #include "ValidateClassify.hpp"
+#include "WipeTowerShrink.hpp"
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Geometry/ConvexHull.hpp"
@@ -160,8 +161,18 @@ void SliceEngine::process_plate(int plate_id)
 
     BOOST_LOG_TRIVIAL(info) << "Slicing completed for plate " << (plate_id + 1);
 
-    // --- Export G-code ---
+    // --- Wipe-tower footprint auto-shrink (WIPE_TOWER_SHRUNK) ---
+    // Between slicing and export: if the tower's real first-layer footprint
+    // (brim + cone base included) exceeds the bed in the depth direction,
+    // re-plan the tower with reduced flush volumes instead of letting
+    // post-processing reject the plate rc=7. Depth-direction only; rotated
+    // towers, near-side brim dips, width overflow and CONFLICT stay on the
+    // existing paths (see apply_wipe_tower_shrink).
     PlateSliceResult slice_result;
+    if (!apply_wipe_tower_shrink(plate_id, print, slice_result))
+        return;
+
+    // --- Export G-code ---
     if (!export_gcode(plate_id, print, slice_result))
         return;
 
@@ -1029,6 +1040,273 @@ bool SliceEngine::run_slicing(int plate_id, Print& print)
         return false;
     }
 
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Wipe-tower footprint auto-shrink (WIPE_TOWER_SHRUNK, 2026-11-18)
+// ----------------------------------------------------------------------------
+// Design record (mirrors src/WipeTowerShrink.hpp): after print.process() the
+// real tower footprint is available via Print::first_layer_wipe_tower_corners
+// (tower rect + stabilization-cone ring, brim included, plate-origin space)
+// — using MEASURED geometry, not an estimate, per the P-08 precedent (the
+// desktop depth estimate was 19.5 mm against a real 26.5 mm footprint).
+//
+// If the footprint overflows the bed in the depth direction only, the flush
+// knobs are scaled down (extra_spacing -> 100% first, then volumes, floored
+// at upstream defaults) and the print is re-applied + re-processed. Those
+// keys invalidate only psWipeTower/psSkirtBrim in the fork
+// (Print::invalidate_state_by_config_options), so the retry re-plans the
+// tower in seconds without re-slicing objects.
+//
+// Scope (user decision 2026-11-18): rotated towers (corners() and the real
+// gcode transform diverge by 2*rib_offset at alpha != 0), near-side brim
+// dips, width overflow and tower/object CONFLICT are NOT handled here — they
+// fall through untouched and keep their existing rc=7 post-processing
+// verdict. The post-processing TOOLPATH_OUTSIDE detector remains the
+// backstop for every case the shrink loop cannot close.
+//
+// Return semantics: true = continue to export (either nothing to do, shrink
+// succeeded with a WIPE_TOWER_SHRUNK warning pushed into result.issues, or
+// shrink abandoned — backstop decides); false = the re-plan threw and the
+// plate is failed with a slicing-stage error (the Print object holds
+// modified state at that point, so silently continuing is not honest).
+bool SliceEngine::apply_wipe_tower_shrink(int plate_id, Slic3r::Print& print, PlateSliceResult& result)
+{
+    // Gate 1: rotation must be 0 (mod 360). Measured corners are only
+    // trustworthy against the real gcode transform at alpha == 0.
+    {
+        const double rotation_raw = print.config().wipe_tower_rotation_angle.value;
+        const double rotation     = std::fmod(std::fabs(rotation_raw), 360.0);
+        if (rotation > orca::kTowerEpsilon && rotation < 360.0 - orca::kTowerEpsilon)
+        {
+            BOOST_LOG_TRIVIAL(info)
+                << "Plate " << plate_id << ": wipe tower rotated (" << rotation_raw
+                << " deg) — footprint auto-shrink skipped (out of v1 scope)";
+            return true;
+        }
+    }
+
+    // Gate 2: bed box from the global printable_area (plate-local frame,
+    // guarded read mirroring run_build_volume_check).
+    orca::BedBox bed;
+    {
+        const auto* pa = m_config.option<ConfigOptionPoints>("printable_area");
+        if (!pa || pa->values.empty())
+            return true; // no printable area to check against — not our verdict to make
+        bed = orca::BedBox{pa->values.front().x(), pa->values.front().x(),
+                           pa->values.front().y(), pa->values.front().y()};
+        for (const Vec2d& pt : pa->values)
+        {
+            bed.min_x = std::min(bed.min_x, pt.x());
+            bed.max_x = std::max(bed.max_x, pt.x());
+            bed.min_y = std::min(bed.min_y, pt.y());
+            bed.max_y = std::max(bed.max_y, pt.y());
+        }
+    }
+
+    // Measure the tower's real footprint (plate-local: corners() adds the
+    // plate origin, translate_to_print_space subtracts it back).
+    const auto measure = [&print](orca::TowerFootprint& fp) -> bool {
+        const Points corners = print.first_layer_wipe_tower_corners();
+        if (corners.empty())
+            return false; // no tower on this plate
+        Vec2d v = print.translate_to_print_space(corners.front());
+        fp = orca::TowerFootprint{v.x(), v.x(), v.y(), v.y()};
+        for (const Point& corner : corners)
+        {
+            v = print.translate_to_print_space(corner);
+            fp.min_x = std::min(fp.min_x, v.x());
+            fp.max_x = std::max(fp.max_x, v.x());
+            fp.min_y = std::min(fp.min_y, v.y());
+            fp.max_y = std::max(fp.max_y, v.y());
+        }
+        return true;
+    };
+
+    orca::TowerFootprint fp;
+    if (!measure(fp))
+        return true; // no wipe tower — nothing to check
+
+    if (!orca::check_tower_footprint(fp, bed).any())
+        return true; // fits already
+
+    const double original_overflow_mm = fp.max_y - bed.max_y;
+
+    // Snapshot the original knob values (typed PrintConfig access; the
+    // effective post-substitution values are what produced this tower).
+    const std::vector<double> original_purges = print.config().filament_minimal_purge_on_wipe_tower.values;
+    const double              original_prime  = print.config().prime_volume.value;
+    const double              original_spacing = print.config().wipe_tower_extra_spacing.value;
+
+    auto record_replan_failure = [this, plate_id](const std::string& what) -> bool {
+        BOOST_LOG_TRIVIAL(error)
+            << "Plate " << plate_id << ": wipe tower shrink re-planning threw: " << what;
+        record_stage_error(EXIT_SLICING_ERROR, make_error(
+            plate_id, "SLICING_ERROR",
+            "Wipe tower auto-shrink failed while re-planning the tower: " + what));
+        return false;
+    };
+
+    // Secant iteration on the depth driver volume: depth is sub-linear in
+    // volume (walls/brim/cone ring/first-layer recompute contribute a fixed
+    // part), so a proportional scale under-shrinks. Each failed attempt adds
+    // a (driver_volume, span) observation; the next plan uses the affine fit.
+    struct Obs { double driver; double span; };
+    std::vector<Obs> observations;
+
+    const auto effective_driver = [&print]() {
+        double v = print.config().prime_volume.value;
+        for (double p : print.config().filament_minimal_purge_on_wipe_tower.values)
+            v = std::max(v, p);
+        return v;
+    };
+
+    for (int attempt = 1; attempt <= 3; ++attempt)
+    {
+        orca::ShrinkInputs inputs;
+        inputs.minimal_purges    = print.config().filament_minimal_purge_on_wipe_tower.values;
+        inputs.prime_volume      = print.config().prime_volume.value;
+        inputs.extra_spacing_pct = print.config().wipe_tower_extra_spacing.value;
+        inputs.flush_matrix      = print.config().flush_volumes_matrix.values;
+        inputs.driver_volume     = effective_driver();
+
+        // Observation for the state that produced the CURRENT footprint:
+        // pushed before any re-apply so attempt N>=2 has >=2 points to fit.
+        observations.push_back(Obs{inputs.driver_volume, fp.max_y - fp.min_y});
+
+        orca::SpanModel model;
+        if (observations.size() >= 2)
+        {
+            const Obs& a = observations[observations.size() - 2];
+            const Obs& b = observations[observations.size() - 1];
+            if (a.driver - b.driver > orca::kTowerEpsilon)
+            {
+                model.slope  = (a.span - b.span) / (a.driver - b.driver);
+                model.offset = a.span - model.slope * a.driver;
+                // Early-out: the model predicts even volume floored to the
+                // upstream defaults cannot reach the budget — stop instead of
+                // burning another re-plan that is guaranteed to stay outside.
+                const double floor_driver =
+                    std::max(std::min(inputs.prime_volume, orca::kFloorPrimeVolume),
+                             [&inputs]() {
+                                 double m = 0.0;
+                                 for (double p : inputs.minimal_purges)
+                                     m = std::max(m, std::min(p, orca::kFloorMinimalPurge));
+                                 return m;
+                             }());
+                const double span_at_floor = model.slope * floor_driver + model.offset;
+                const double budget        = (bed.max_y - orca::kTowerShrinkSafetyMargin) - fp.min_y;
+                if (span_at_floor > budget)
+                {
+                    BOOST_LOG_TRIVIAL(warning)
+                        << "Plate " << plate_id << ": wipe tower footprint cannot fit even at "
+                           "floored volumes (model: span " << span_at_floor << " mm at driver "
+                        << floor_driver << " mm3 vs budget " << budget << " mm) — leaving the "
+                           "verdict to post-processing";
+                    return true;
+                }
+            }
+        }
+
+        const orca::ShrinkPlan plan = orca::plan_wipe_tower_shrink(fp, bed, inputs, model);
+        if (!plan.feasible)
+        {
+            BOOST_LOG_TRIVIAL(warning)
+                << "Plate " << plate_id << ": wipe tower footprint overflows the bed but no "
+                   "shrink knob can move (floored / out-of-scope direction) — leaving the "
+                   "verdict to post-processing";
+            return true;
+        }
+
+        BOOST_LOG_TRIVIAL(info)
+            << "Plate " << plate_id << ": wipe tower footprint overflows the bed by "
+            << (fp.max_y - bed.max_y) << " mm (far edge " << fp.max_y << " > " << bed.max_y
+            << "); shrink attempt " << attempt << ": volume_scale=" << plan.volume_scale
+            << " extra_spacing " << inputs.extra_spacing_pct << "% -> " << plan.extra_spacing_pct
+            << "%" << (plan.floored ? " (floored)" : "");
+
+        // Re-apply the per-plate merged config with the shrunk knobs. Only
+        // psWipeTower/psSkirtBrim are invalidated, so process() re-plans the
+        // tower without re-slicing objects.
+        DynamicPrintConfig merged = prepare_merged_config_for_plate(plate_id);
+        merged.set_key_value("filament_minimal_purge_on_wipe_tower",
+                             new ConfigOptionFloats(plan.minimal_purges));
+        merged.set_key_value("prime_volume", new ConfigOptionFloat(plan.prime_volume));
+        merged.set_key_value("wipe_tower_extra_spacing", new ConfigOptionPercent(plan.extra_spacing_pct));
+        if (!plan.flush_matrix.empty())
+            merged.set_key_value("flush_volumes_matrix", new ConfigOptionFloats(plan.flush_matrix));
+
+        try
+        {
+            print.apply(m_model, merged);
+            print.process();
+        }
+        catch (const CanceledException&)
+        {
+            // Same grade run_slicing uses for cancellation.
+            BOOST_LOG_TRIVIAL(error) << "Plate " << plate_id << ": wipe tower shrink re-planning was cancelled";
+            record_stage_error(EXIT_SLICING_ERROR, make_error(
+                plate_id, "SLICING_CANCELLED",
+                "Slicing was cancelled while re-planning the wipe tower."));
+            return false;
+        }
+        catch (const std::exception& e)
+        {
+            return record_replan_failure(e.what());
+        }
+        catch (...)
+        {
+            return record_replan_failure("non-standard exception");
+        }
+
+        if (!measure(fp))
+            return true; // tower vanished after re-plan — export decides
+
+        if (!orca::check_tower_footprint(fp, bed).any())
+        {
+            // Shrink landed. Report honestly (input-validation harness: no
+            // silent fix). Level = warning, NOT serious_warning: this
+            // engine's contract treats serious_warning as delivery-blocking
+            // (assemble_plate_stats counts it into plate_has_error -> rc=6,
+            // same grade TOOLPATH_CONFLICT uses to block); the product
+            // decision here is "shrunk tower still delivers", so the note
+            // rides along at warning level on a successful plate.
+            auto fmt1 = [](double d) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%.1f", d);
+                return std::string(buf);
+            };
+            auto fmt_vec = [&fmt1](const std::vector<double>& v) {
+                std::string s;
+                for (double d : v) { if (!s.empty()) s += "/"; s += fmt1(d); }
+                return s;
+            };
+            result.issues.push_back(make_warning(
+                plate_id, "WIPE_TOWER_SHRUNK",
+                "Wipe tower footprint exceeded the printable area by " + fmt1(original_overflow_mm) +
+                    " mm and was automatically shrunk to fit: "
+                    "filament_minimal_purge_on_wipe_tower " + fmt_vec(original_purges) + " -> " +
+                    fmt_vec(print.config().filament_minimal_purge_on_wipe_tower.values) + " mm3, "
+                    "prime_volume " + fmt1(original_prime) + " -> " +
+                    fmt1(print.config().prime_volume.value) + " mm3, "
+                    "wipe_tower_extra_spacing " + fmt1(original_spacing) + "% -> " +
+                    fmt1(print.config().wipe_tower_extra_spacing.value) + "%. "
+                    "Reduced tower flushing may increase color-transition contamination.",
+                "wipe_tower",
+                "Reposition the wipe tower in the project or lower its flush volumes so no automatic reduction is needed."));
+            BOOST_LOG_TRIVIAL(info)
+                << "Plate " << plate_id << ": wipe tower shrunk to fit after " << attempt
+                << " re-plan(s); far edge now " << fp.max_y << " (bed max " << bed.max_y << ")";
+            return true;
+        }
+        // Still overflowing — loop: the plan recomputes against the
+        // re-measured geometry with the updated secant model.
+    }
+
+    BOOST_LOG_TRIVIAL(warning)
+        << "Plate " << plate_id << ": wipe tower still overflows the bed after 3 shrink "
+           "attempts — leaving the verdict to post-processing (TOOLPATH_OUTSIDE)";
     return true;
 }
 
