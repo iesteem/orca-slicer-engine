@@ -37,9 +37,11 @@
 #include <vector>
 
 #include <boost/filesystem.hpp>
+#include <nlohmann/json.hpp>
 
 #include "libslic3r/Utils.hpp"   // set_data_dir / set_resources_dir
 
+#include "JsonReport.hpp"
 #include "SliceEngine.hpp"
 
 static const char* kResources = ORCA_TEST_RESOURCES;
@@ -83,6 +85,73 @@ std::string extract_3mf_text(const std::string& gcode_3mf_path, const std::strin
     std::ifstream f(tmp, std::ios::binary);
     REQUIRE(f.good());
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+// Slice one CSV field (index-th) out of a "; key = a,b,c" G-code header
+// echo line. Returns "" when the key or the index is absent — callers
+// CHECK against the expected literal, so a missing line fails loudly.
+std::string header_csv_field(const std::string &gcode, const std::string &key, size_t index)
+{
+    const std::string marker = "; " + key + " = ";
+    const size_t pos = gcode.find(marker);
+    if (pos == std::string::npos)
+        return "";
+    const size_t begin = pos + marker.size();
+    const size_t end = gcode.find('\n', begin);
+    const std::string line = gcode.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+    size_t field = 0;
+    size_t start = 0;
+    while (start <= line.size())
+    {
+        const size_t comma = line.find(',', start);
+        std::string tok = line.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        if (field == index)
+        {
+            const size_t b = tok.find_first_not_of(" \t");
+            const size_t e = tok.find_last_not_of(" \t\r");
+            return b == std::string::npos ? "" : tok.substr(b, e - b + 1);
+        }
+        ++field;
+        if (comma == std::string::npos)
+            break;
+        start = comma + 1;
+    }
+    return "";
+}
+
+// One slot's flow state in the packaged project_settings.config: the
+// declaration (filament_volume_type[slot]) plus the slot's segments of
+// filament_flow_support / filament_max_volumetric_speed, sliced by the
+// packaged filament_flow_step_size layout. Same shell-out rationale as
+// extract_gcode / extract_3mf_text.
+struct ConfigSlotFlowState
+{
+    std::string declared;
+    std::string support_segment; // comma-joined
+    std::string fmvs_segment;    // comma-joined
+};
+ConfigSlotFlowState read_config_slot_flow_state(const std::string &gcode_3mf_path, size_t slot)
+{
+    const std::string tmp = "/tmp/orca_test_hf_slot_state.txt";
+    boost::filesystem::remove(tmp);
+    const std::string cmd =
+        "python3 -c \"import zipfile,json;"
+        "z=zipfile.ZipFile('" + gcode_3mf_path + "');"
+        "d=json.loads(z.read('Metadata/project_settings.config'));"
+        "st=[int(x) for x in d['filament_flow_step_size']];"
+        "s=sum(st[:" + std::to_string(slot) + "]);n=st[" + std::to_string(slot) + "];"
+        "print(d['filament_volume_type'][" + std::to_string(slot) + "]);"
+        "print(','.join(d['filament_flow_support'][s:s+n]));"
+        "print(','.join(d['filament_max_volumetric_speed'][s:s+n]))\" > '" + tmp + "'";
+    const int rc = std::system(cmd.c_str());
+    REQUIRE(rc == 0);
+    std::ifstream f(tmp);
+    REQUIRE(f.good());
+    ConfigSlotFlowState state;
+    std::getline(f, state.declared);
+    std::getline(f, state.support_segment);
+    std::getline(f, state.fmvs_segment);
+    return state;
 }
 
 // Per-extruder maximum print (non-travel) feedrate in mm/s. Feedrates in the
@@ -143,6 +212,24 @@ TEST_CASE("High-flow variant reaches G-code feedrates (whitelist fixture)", "[in
     // rather than silently passing.
     REQUIRE(engine.stats().success);
     REQUIRE(engine.exit_code() == 0);
+
+    // JSON declaration layer (2.2.1): every used slot's filament detail
+    // carries the post-apply flow type declaration. All 8 slots are active
+    // in this project; details are ordered by slot id (std::map key).
+    const auto& wl_plate = engine.stats().plates.at(0);
+    REQUIRE(wl_plate.filament_details.size() == 8);
+    for (const auto& d : wl_plate.filament_details)
+        CHECK(d.volume_type == "high_flow");
+    // Emission: the field rides inside plates[].filaments[] entries.
+    {
+        const auto j = nlohmann::json::parse(build_statistics_json(
+            engine.stats(), "/tmp/orca_test_hf_whitelist.gcode.3mf"));
+        for (const auto& fj : j["plates"].at(0)["filaments"])
+        {
+            INFO("filaments entry " << fj.dump());
+            CHECK(fj["volume_type"] == "high_flow");
+        }
+    }
 
     const std::string gcode = extract_gcode("/tmp/orca_test_hf_whitelist.gcode.3mf");
 
@@ -289,6 +376,145 @@ TEST_CASE("Nozzle volume type survives printer preset substitution", "[integrati
     boost::filesystem::remove("/tmp/orca_test_hf_extract.gcode", ec);
 }
 
+TEST_CASE("Single-tier official preset silently collapses project high_flow tier (tier-collapse fixture)",
+          "[integration][highflow]")
+{
+    // Fixture high_flow_tier_collapse.3mf (constructed 2026-11-06 from
+    // high_flow_whitelist.3mf): slot 1 (Generic PLA-CF — official preset
+    // declares one variant) carries a project-level two-tier segment:
+    //   filament_flow_support          slot 1 = ["standard","high_flow"]
+    //   filament_max_volumetric_speed  slot 1 = ["12","33"]
+    // with all 19 flow-variant keys re-laid out consistently and
+    // filament_flow_step_size slot 1 grown 1→2, while filament_volume_type
+    // stays high_flow on every slot.
+    //
+    // Pinned behavior (intentional, S2 lineage —
+    // PresetRollback::overwrite_flow_variant_segment, PresetRollback.cpp):
+    // substituting the official single-tier preset rewrites slot 1's segment
+    // to the preset's single declared variant, silently dropping the
+    // project's high_flow tier (33), while the packaged
+    // filament_volume_type keeps declaring high_flow. The declaration layer
+    // alone is therefore not proof of effect — the segment storage and the
+    // per-slot G-code header echo reveal the fallback. The JSON issues stay
+    // generic (FILAMENT_SUBSTITUTED); no flow-specific warning exists. If
+    // product later decides to surface the tier loss (P-15 lineage), the
+    // no-FLOW-issue CHECK below fails on purpose — update it together with
+    // that decision.
+    Slic3r::set_resources_dir(kResources);
+    Slic3r::set_data_dir(kResources);
+
+    EngineConfig cfg;
+    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/high_flow_tier_collapse.3mf";
+    cfg.max_size_mb = 0;
+    cfg.temp_dir = "/tmp";
+    cfg.output_base = "/tmp/orca_test_hf_trap";
+
+    std::vector<std::string> temp_files;
+    SliceEngine engine(cfg, temp_files);
+
+    // Pre-run cleanup: stale-artifact relocation trap (see the nvt test
+    // above for the mechanism).
+    boost::filesystem::remove("/tmp/orca_test_hf_trap.gcode.3mf");
+
+    engine.run();
+
+    REQUIRE(engine.stats().success);
+    REQUIRE(engine.exit_code() == 0);
+
+    // The pinned collapse only happens through preset substitution — without
+    // it the fixture would slice on its own two-tier values and the test
+    // would be vacuous.
+    bool any_filament_substituted = false;
+    for (const auto &iss : engine.stats().issues)
+        if (iss.code == "FILAMENT_SUBSTITUTED" || iss.code == "FILAMENT_ROLLED_BACK")
+            any_filament_substituted = true;
+    REQUIRE(any_filament_substituted);
+
+    // Packaged project_settings.config — declaration vs segment storage.
+    const ConfigSlotFlowState cfg_state = read_config_slot_flow_state("/tmp/orca_test_hf_trap.gcode.3mf", 1);
+    // Declaration layer: still high_flow — pure pass-through, untouched.
+    CHECK(cfg_state.declared == "high_flow");
+    // Segment storage: the official single-tier preset collapsed the
+    // project's ["standard","high_flow"] back to ["standard"] …
+    CHECK(cfg_state.support_segment == "standard");
+    // … and the project's high_flow tier value 33 is gone (slot keeps 12).
+    CHECK(cfg_state.fmvs_segment == "12");
+
+    // G-code header echo — per-slot resolved values. Slot 1 resolves to the
+    // standard tier despite the high_flow declaration, while slot 2
+    // (official two-tier SnapSpeed preset, same declaration) resolves its
+    // high tier — the contrast that makes the fallback visible.
+    const std::string gcode = extract_gcode("/tmp/orca_test_hf_trap.gcode.3mf");
+    CHECK(header_csv_field(gcode, "filament_volume_type", 1) == "high_flow");
+    CHECK(header_csv_field(gcode, "filament_max_volumetric_speed", 1) == "12");
+    CHECK(header_csv_field(gcode, "filament_max_volumetric_speed", 2) == "40");
+
+    // JSON declaration layer (2.2.1): slot 1's entry mirrors the packaged
+    // DECLARATION (high_flow), not the collapsed segment — the field is the
+    // declaration that drove slicing, never proof the high tier took effect
+    // (contract: docs/requirements/json-output.md 2.2.1 row).
+    {
+        const auto& tc_plate = engine.stats().plates.at(0);
+        REQUIRE(tc_plate.filament_details.size() == 8);
+        CHECK(tc_plate.filament_details.at(1).volume_type == "high_flow");
+    }
+
+    // Silence pin: the tier loss rides the generic FILAMENT_SUBSTITUTED
+    // message; no flow-specific issue code exists today.
+    for (const auto &iss : engine.stats().issues)
+        CHECK(iss.code.find("FLOW") == std::string::npos);
+
+    boost::system::error_code ec;
+    boost::filesystem::remove("/tmp/orca_test_hf_trap.gcode.3mf", ec);
+    boost::filesystem::remove("/tmp/orca_test_hf_extract.gcode", ec);
+    boost::filesystem::remove("/tmp/orca_test_hf_slot_state.txt", ec);
+}
+
+TEST_CASE("filaments[].volume_type collapses to standard when project declares no flow type",
+          "[integration][highflow]")
+{
+    // geom_above_bed_ok.3mf carries no filament_volume_type: the config
+    // backfill creates the key with the fvtStandard default, and the join
+    // must render "standard" for the used slot. Pins the missing/empty →
+    // standard contract the App one-key print flow relies on (the App-side
+    // fallback and the engine-side collapse must agree on one value domain).
+    Slic3r::set_resources_dir(kResources);
+    Slic3r::set_data_dir(kResources);
+
+    EngineConfig cfg;
+    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/geom_above_bed_ok.3mf";
+    cfg.max_size_mb = 0;
+    cfg.temp_dir = "/tmp";
+    cfg.output_base = "/tmp/orca_test_hf_std";
+
+    std::vector<std::string> temp_files;
+    SliceEngine engine(cfg, temp_files);
+
+    // Stale-artifact relocation trap — same pre-run cleanup as the cases
+    // above (an existing file at the output path silently relocates output).
+    boost::system::error_code ec;
+    boost::filesystem::remove("/tmp/orca_test_hf_std.gcode.3mf", ec);
+
+    engine.run();
+
+    REQUIRE(engine.stats().success);
+    REQUIRE(engine.exit_code() == 0);
+
+    const auto& plate = engine.stats().plates.at(0);
+    REQUIRE(plate.filament_details.size() == 1);
+    CHECK(plate.filament_details.at(0).volume_type == "standard");
+
+    // Emission: parsed report carries the field inside plates[].filaments[]
+    // with the collapsed default.
+    {
+        const auto j = nlohmann::json::parse(
+            build_statistics_json(engine.stats(), "/tmp/orca_test_hf_std.gcode.3mf"));
+        CHECK(j["plates"].at(0)["filaments"].at(0)["volume_type"] == "standard");
+    }
+
+    boost::filesystem::remove("/tmp/orca_test_hf_std.gcode.3mf", ec);
+}
+
 TEST_CASE("Wipe tower rotation angle survives process preset substitution", "[integration][highflow]")
 {
     // P-30: wipe_tower_rotation_angle is project-owned state (the desktop
@@ -406,4 +632,210 @@ TEST_CASE("Output path relocation is surfaced, not silent", "[integration][slice
     boost::system::error_code ec;
     boost::filesystem::remove(contract_path, ec);
     boost::filesystem::remove(engine.output_path(), ec);
+}
+
+// ============================================================================
+// P-35: filament z_hop override must reach the G-code generator at runtime
+// ============================================================================
+
+// Count spiral-lift full circles (G3 with the P1 360-degree marker) per
+// current tool. _spiral_travel_to_z emits "G3 ... P1" once per forced
+// layer-change SpiralLift; ownership = the last T command before the arc.
+static std::map<int, int> spiral_full_circles_per_tool(const std::string& gcode)
+{
+    std::map<int, int> counts;
+    std::regex  tool_re(R"(^T(\d+))");
+    std::smatch m;
+    int         cur = -1;
+    std::istringstream iss(gcode);
+    std::string line;
+    while (std::getline(iss, line))
+    {
+        if (std::regex_search(line, m, tool_re))
+            cur = std::stoi(m[1]);
+        if (line.rfind("G3 ", 0) == 0 && line.find(" P1") != std::string::npos)
+            ++counts[cur];
+    }
+    return counts;
+}
+
+// List the packaged per-plate G-code entry names (e.g. "Metadata/plate_1.gcode").
+static std::vector<std::string> gcode_entries(const std::string& gcode_3mf_path)
+{
+    const std::string tmp = "/tmp/orca_test_zhop_entries.txt";
+    boost::filesystem::remove(tmp);
+    const std::string cmd =
+        "python3 -c \"import zipfile;"
+        "z=zipfile.ZipFile('" + gcode_3mf_path + "');"
+        "open('" + tmp + "','w').write(' '.join(n for n in z.namelist() if n.endswith('.gcode')))\"";
+    REQUIRE(std::system(cmd.c_str()) == 0);
+    std::ifstream f(tmp);
+    REQUIRE(f.good());
+    std::vector<std::string> names;
+    std::string              line;
+    while (std::getline(f, line, ' '))
+        if (!line.empty())
+            names.push_back(line);
+    boost::filesystem::remove(tmp);
+    return names;
+}
+
+// Assert no G2/G3 arc moves on any plate of the packaged output, with
+// per-tool spiral attribution in the failure message. Shared regression
+// guard for the P-35 field fixture (correct composed data) and the S2
+// nil-variant fixture (stale/nil project data).
+static void require_zero_arcs_all_plates(const std::string& gcode_3mf_path)
+{
+    for (const auto& entry : gcode_entries(gcode_3mf_path))
+    {
+        const std::string g = extract_3mf_text(gcode_3mf_path, entry);
+        int arcs = 0;
+        std::istringstream iss(g);
+        std::string line;
+        while (std::getline(iss, line))
+            if (line.rfind("G2 ", 0) == 0 || line.rfind("G3 ", 0) == 0)
+                ++arcs;
+        const auto spirals = spiral_full_circles_per_tool(g);
+        int         spiral_total = 0;
+        for (const auto& [tool, n] : spirals)
+            spiral_total += n;
+        std::ostringstream per_tool;
+        for (const auto& [t, n] : spirals)
+            per_tool << "T" << t << ":" << n << " ";
+        INFO(entry << ": arcs=" << arcs << " spirals=" << spiral_total
+                   << " per-tool=" << per_tool.str());
+        REQUIRE(arcs == 0);
+    }
+}
+
+TEST_CASE("P-35: filament z_hop override reaches runtime, no spiral arcs (2033 field fixture)",
+          "[integration][zhop]")
+{
+    // Fixture = the recovered 2033 cloud-task input: bed-filling 270 mm
+    // walls-only cube (1350 layers) on Snapmaker U1 0.4, SnapSpeed x4. The
+    // project carries the full desktop-composed flow data
+    // (filament_z_hop_types = [Slope Lift x8], filament_flow_step_size =
+    // [2,2,2,2], interleaved filament_flow_support) while the machine base
+    // z_hop_types stays "Auto Lift" x4.
+    //
+    // Pre-P-35 (fork 376524d9a6 ordering bug in GCode::_do_export) the
+    // engine's generator config was re-clobbered with the PRE-override
+    // full-print-config snapshot, so the runtime saw flat Auto Lift ->
+    // every layer change forced SpiralLift -> 1344 full-circle G3 arcs per
+    // cube plate with r = 1.217 mm sweeping outside the bed (X -0.548) ->
+    // U1 firmware refused the file. Post-fix the override wins: lift
+    // resolves to Slope (straight ramps, line-identical to desktop 2.4.1
+    // output at the failure site), zero arcs, and the near-boundary warning
+    // must not fire because no slot's effective lift type stays
+    // spiral-active.
+    Slic3r::set_resources_dir(kResources);
+    Slic3r::set_data_dir(kResources);
+
+    const std::string out3mf = "/tmp/orca_test_zhop_repro.gcode.3mf";
+    {   // Pre-clean: an occupied output path silently relocates (P-17 trap).
+        boost::system::error_code ec;
+        boost::filesystem::remove(out3mf, ec);
+    }
+
+    EngineConfig cfg;
+    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/u1_spiral_zhop_repro.3mf";
+    cfg.max_size_mb = 0;
+    cfg.temp_dir = "/tmp";
+    cfg.output_base = "/tmp/orca_test_zhop_repro";
+
+    std::vector<std::string> temp_files;
+    SliceEngine engine(cfg, temp_files);
+    engine.run();
+
+    // Success-path test: substitution/validation regressions surface as
+    // false failures here rather than silently passing.
+    REQUIRE(engine.stats().success);
+    REQUIRE(engine.exit_code() == 0);
+
+    // Effective-value warning gate: the machine base is Auto Lift x4, but
+    // after the override every slot's effective lift is Slope. A
+    // SPIRAL_LIFT_NEAR_BOUNDARY warning here would be the false positive
+    // the P-35 check_spiral_lift_near_boundary fix removes.
+    for (const auto& iss : engine.stats().issues)
+    {
+        INFO("issue " << iss.code << " plate " << iss.plate_id);
+        REQUIRE(iss.code != "SPIRAL_LIFT_NEAR_BOUNDARY");
+    }
+
+    // Core regression: zero arcs on ANY plate (pre-fix: 1344 + 1344 + 4 + 4
+    // spiral full circles). The cube is polyhedral, so no legitimate G2/G3
+    // arc-fitting moves exist either.
+    require_zero_arcs_all_plates(out3mf);
+
+    // Config echo documents that the composed filament data survived the
+    // pipeline. NOTE (P-35 trap): the echo comes from the PRE-override
+    // full_print_config snapshot — it proves transport, not runtime; the
+    // arc assertions above pin the runtime side.
+    const std::string g1 = extract_3mf_text(out3mf, "Metadata/plate_1.gcode");
+    REQUIRE(g1.find("; filament_z_hop_types = Slope Lift,Slope Lift,Slope Lift,Slope Lift")
+            != std::string::npos);
+    REQUIRE(g1.find("; filament_flow_step_size = 2,2,2,2") != std::string::npos);
+
+    boost::system::error_code ec;
+    boost::filesystem::remove(out3mf, ec);
+}
+
+TEST_CASE("S2: official flow-variant segment replaces nil project data", "[integration][zhop][nilvariant]")
+{
+    // Fixture derived from the 2033 field input (u1_spiral_zhop_repro.3mf):
+    // identical except filament_z_hop_types is nil x8 — the "stale/nil
+    // flow data" input class (old desktop exports, converter tools,
+    // App-generated files). Desktop refreshes such keys from the system
+    // preset on project load (PresetCollection::load_external_preset,
+    // Preset.cpp:2121-2150 restores keys outside different_settings_to_
+    // system); pre-S2 the engine's overwriteExtruderFrom skipped the whole
+    // flow-variant family, so nil survived substitution -> the machine base
+    // "Auto Lift" won at runtime -> 1344+1344 spiral full circles per run
+    // (nil never engages the PrintApply override: whole-option is_nil).
+    //
+    // Post-S2 the official SnapSpeed segment [Slope Lift, Slope Lift] is
+    // rewritten per slot before the flat copy loop: zero arcs, echo
+    // collapses to Slope x4, no near-boundary false warning.
+    Slic3r::set_resources_dir(kResources);
+    Slic3r::set_data_dir(kResources);
+
+    const std::string out3mf = "/tmp/orca_test_zhop_nil.gcode.3mf";
+    {   // Pre-clean: an occupied output path silently relocates (P-17 trap).
+        boost::system::error_code ec;
+        boost::filesystem::remove(out3mf, ec);
+    }
+
+    EngineConfig cfg;
+    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/u1_spiral_zhop_nil.3mf";
+    cfg.max_size_mb = 0;
+    cfg.temp_dir = "/tmp";
+    cfg.output_base = "/tmp/orca_test_zhop_nil";
+
+    std::vector<std::string> temp_files;
+    SliceEngine engine(cfg, temp_files);
+    engine.run();
+
+    REQUIRE(engine.stats().success);
+    REQUIRE(engine.exit_code() == 0);
+
+    // Effective lift is Slope on every slot after the official rewrite.
+    for (const auto& iss : engine.stats().issues)
+    {
+        INFO("issue " << iss.code << " plate " << iss.plate_id);
+        REQUIRE(iss.code != "SPIRAL_LIFT_NEAR_BOUNDARY");
+    }
+
+    // Pre-S2: 1344 + 1344 spiral full circles (nil -> machine Auto ->
+    // forced SpiralLift). Same zero-arc guard as the field fixture.
+    require_zero_arcs_all_plates(out3mf);
+
+    // The composed filament key now carries the OFFICIAL preset segment
+    // (was nil passthrough pre-S2 — echo said "nil,nil,nil,nil").
+    const std::string g1 = extract_3mf_text(out3mf, "Metadata/plate_1.gcode");
+    REQUIRE(g1.find("; filament_z_hop_types = Slope Lift,Slope Lift,Slope Lift,Slope Lift")
+            != std::string::npos);
+    REQUIRE(g1.find("; filament_flow_step_size = 2,2,2,2") != std::string::npos);
+
+    boost::system::error_code ec;
+    boost::filesystem::remove(out3mf, ec);
 }

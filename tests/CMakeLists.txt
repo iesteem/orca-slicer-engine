@@ -20,6 +20,8 @@
 #   - SlicingDeadline.hpp:  deadline_expired() (extracted from SliceEngine)
 #   - BuildVolumeClassify.hpp: classify_build_volume_issues() (from SliceEngine)
 #   - ValidateClassify.hpp: classify_validate_exception() (from SliceEngine)
+#   - FlushVolumes.hpp:     normalize_flush_volumes() (from SliceEngine)
+#   - OutsideAttribution.hpp: OutsideAttributionCollector (from SliceEngine)
 # Utils.cpp is the only .cpp linked (for format_time_hhmmss/generate_output_path);
 # the rest are header-only inline. gc-sections drops Utils.cpp's unused
 # libslic3r references so the test binary stays free of libslic3r.
@@ -33,6 +35,8 @@ add_executable(engine-tests
     test_slicing_deadline.cpp
     test_build_volume_classify.cpp
     test_validate_classify.cpp
+    test_flush_volumes.cpp
+    test_outside_attribution.cpp
 )
 
 # Utils.cpp also contains resize_thumbnail()/format_exception_context() which
@@ -43,8 +47,15 @@ add_executable(engine-tests
 target_compile_options(engine-tests PRIVATE -ffunction-sections -fdata-sections)
 target_link_options(engine-tests PRIVATE -Wl,--gc-sections)
 
-target_include_directories(engine-tests PRIVATE
+# Vendored Catch2 amalgamation: third-party code — compile the .cpp with all
+# warnings silenced (last -w wins over the target's -Wall) and take its
+# headers via a SYSTEM include dir (B6 P1/P2).
+set_source_files_properties(catch2/catch_amalgamated.cpp PROPERTIES COMPILE_OPTIONS "-w")
+
+target_include_directories(engine-tests SYSTEM PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/catch2     # <catch_amalgamated.hpp>
+)
+target_include_directories(engine-tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}            # test_utils.hpp (if added later)
     ${CMAKE_SOURCE_DIR}/src                # Utils.hpp, Types.hpp
 )
@@ -55,8 +66,10 @@ target_include_directories(engine-tests PRIVATE
 # so the test target never hard-codes absolute paths. The project only supports
 # the ORCA_STATIC (single static binary) mode, so the static boost archives are
 # always used here.
-target_include_directories(engine-tests PRIVATE ${ORCA_STATIC_INCLUDES})
+target_include_directories(engine-tests SYSTEM PRIVATE ${ORCA_STATIC_INCLUDES})
 target_link_libraries(engine-tests PRIVATE ${ORCA_STATIC_BOOST_LIBS})
+
+orca_target_warnings(engine-tests)
 
 target_sources(engine-tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/Utils.cpp
@@ -98,10 +111,16 @@ if(ORCA_STATIC)
         test_unsupported.cpp
         test_accuracy.cpp
         test_high_flow.cpp
+        test_filament_is_support.cpp
         test_print_sequence.cpp
         test_c_api.cpp
         test_cli.cpp
         ${CMAKE_SOURCE_DIR}/src/SliceEngine.cpp
+        ${CMAKE_SOURCE_DIR}/src/SliceEngineLoad.cpp
+        ${CMAKE_SOURCE_DIR}/src/SliceEnginePresets.cpp
+        ${CMAKE_SOURCE_DIR}/src/SliceEngineGeometry.cpp
+        ${CMAKE_SOURCE_DIR}/src/SliceEnginePlate.cpp
+        ${CMAKE_SOURCE_DIR}/src/SliceEngineOutput.cpp
         ${CMAKE_SOURCE_DIR}/src/slic3r_c_api.cpp
         ${CMAKE_SOURCE_DIR}/src/PresetRollback.cpp
         ${CMAKE_SOURCE_DIR}/src/JsonReport.cpp
@@ -113,21 +132,43 @@ if(ORCA_STATIC)
 
     # Reuse the exact include dirs / defines / flags / link list of the static
     # engine (see CMakeLists.txt:56-77). Drop non-existent include dirs.
-    # Also add tests/catch2 (for <catch_amalgamated.hpp>) and tests/ itself.
-    set(_int_inc_dirs
-        "${CMAKE_CURRENT_SOURCE_DIR}/catch2"
-        "${CMAKE_CURRENT_SOURCE_DIR}"
-        "${CMAKE_SOURCE_DIR}/src")
+    # Own dirs (tests/, src/) stay non-SYSTEM; vendored catch2 and every
+    # dependency header dir are SYSTEM (B6 P1) so their warnings stay out.
+    set_source_files_properties(catch2/catch_amalgamated.cpp PROPERTIES COMPILE_OPTIONS "-w")
+    set(_int_ext_inc_dirs "")
     foreach(_d IN LISTS ORCA_STATIC_INCLUDES)
         if(EXISTS "${_d}")
-            list(APPEND _int_inc_dirs "${_d}")
+            list(APPEND _int_ext_inc_dirs "${_d}")
         endif()
     endforeach()
-    target_include_directories(engine-integration PRIVATE ${_int_inc_dirs})
+    target_include_directories(engine-integration SYSTEM PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/catch2"
+        ${_int_ext_inc_dirs})
+    target_include_directories(engine-integration PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_SOURCE_DIR}/src")
 
     # test_cli.cpp shells out to the real executable; make sure it is built
     # first and pass its path in.
     add_dependencies(engine-integration orca-slice-engine)
+
+    # Test resources root (B4, 2026-11-06): the integration tests drive
+    # slic3r_create()/CLI -r against real presets under <root>/profiles.
+    # Default = the repo's resources/profiles submodule (snapmaker-profiles);
+    # an SDK layout (CI) or out-of-tree resources can point elsewhere with
+    # -DORCA_TEST_RESOURCES_ROOT=<path> instead of editing this file;
+    # configure fails fast with guidance when wrong — a missing-resources
+    # failure otherwise surfaces only mid-suite as PRESETS_MISSING test errors.
+    set(ORCA_TEST_RESOURCES_ROOT "${CMAKE_SOURCE_DIR}/resources"
+        CACHE PATH "Resources root containing profiles/ for engine-integration tests")
+    if(NOT EXISTS "${ORCA_TEST_RESOURCES_ROOT}"
+       OR NOT EXISTS "${ORCA_TEST_RESOURCES_ROOT}/profiles")
+        message(FATAL_ERROR
+            "ORCA_TEST_RESOURCES_ROOT='${ORCA_TEST_RESOURCES_ROOT}' does not contain profiles/.\n"
+            "The integration tests consume real presets via slic3r_create()/CLI -r.\n"
+            "Fix: git submodule update --init   (default layout <repo>/resources)\n"
+            "or:  -DORCA_TEST_RESOURCES_ROOT=<resources root containing profiles/>")
+    endif()
 
     target_compile_definitions(engine-integration PRIVATE
         ${ORCA_STATIC_DEFINES}
@@ -135,19 +176,26 @@ if(ORCA_STATIC)
         ORCA_ENGINE_EXE="$<TARGET_FILE:orca-slice-engine>"
         ORCA_TEST_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/u1_preset_test.3mf"
         ORCA_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
-        ORCA_TEST_RESOURCES="${CMAKE_SOURCE_DIR}/package/resources/profiles"
+        ORCA_TEST_RESOURCES="${ORCA_TEST_RESOURCES_ROOT}/profiles"
         # Root containing profiles/ — what slic3r_create() and CLI -r expect
         # (the C API appends "/profiles" itself; see slic3r_c_api.cpp).
-        ORCA_TEST_RESOURCES_ROOT="${CMAKE_SOURCE_DIR}/package/resources"
+        ORCA_TEST_RESOURCES_ROOT="${ORCA_TEST_RESOURCES_ROOT}"
     )
 
     target_compile_options(engine-integration PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:-fext-numeric-literals;-fsigned-char>)
+    orca_target_warnings(engine-integration)
     set_target_properties(engine-integration PROPERTIES
         CXX_STANDARD 17 CXX_EXTENSIONS ON
         POSITION_INDEPENDENT_CODE ON)
 
     target_link_libraries(engine-integration PRIVATE ${ORCA_STATIC_LIBS})
+    # LTO -Wodr suppression, same as the engine target. Re-verified 2026-11-13:
+    # with this flag removed the link emits exactly one fork-side warning
+    # (dep_TBB tbbmalloc/Customize.h:95 tbb::detail::d1::notify_type [-Wodr])
+    # from inside the prebuilt .a — not from this repo's own headers, which
+    # are ODR-clean since BuildVolumeClassify.hpp got its missing `inline`.
+    target_link_options(engine-integration PRIVATE -Wno-odr)
 
     add_test(NAME engine-integration COMMAND engine-integration
         -r console

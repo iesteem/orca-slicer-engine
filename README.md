@@ -1,6 +1,6 @@
 # orca-slice-engine
 
-Static slicing engine. Compiles `main.c` (C CLI frontend) together with the engine C++ sources into a single `orca-slice-engine` binary that **statically links libslic3r + all dependencies** (libslic3r, CGAL, OCCT, Boost, OpenCV, TBB) — no `.so`/`.dll` at runtime. Linux only.
+Static slicing engine. Compiles `main.c` (C CLI frontend) together with the engine C++ sources into a single `orca-slice-engine` binary that **statically links libslic3r + all bundled dependencies** (CGAL, OCCT, Boost, OpenCV, TBB). At runtime only the standard system libraries remain dynamic (`readelf -d` → libstdc++, libexpat, libfontconfig, libz, libm, libgcc_s, libc, ld-linux); no project-specific `.so`/`.dll`. Linux only.
 
 ## Project documents
 
@@ -14,8 +14,9 @@ Static slicing engine. Compiles `main.c` (C CLI frontend) together with the engi
 ```
 orca-slice-engine (single static binary, Linux)
   ├── main.c                 ← C CLI frontend (pure C, #include "slic3r_c_api.h")
-  ├── slic3r_c_api.{h,cpp}   ← ABI boundary: 7 pure-C exports, zero C++ type leakage
-  ├── SliceEngine.cpp + engine sources (JsonReport / GeometryCheck / Utils / PresetRollback / nanosvg)
+  ├── slic3r_c_api.{h,cpp}   ← ABI boundary: 8 pure-C exports, zero C++ type leakage
+  ├── SliceEngine*.cpp + engine sources (JsonReport / GeometryCheck / Utils / PresetRollback)
+  │     (class split per domain: core / Load / Presets / Geometry / Plate / Output)
   └── statically linked: libslic3r.a + CGAL + OCCT + Boost + OpenCV + TBB
 ```
 
@@ -38,12 +39,18 @@ defines (`ORCA_STATIC_DEFINES`):
 ORCA_ROOT=/path/to/OrcaSlicer scripts/gen_static_libs.sh
 ```
 
-You also need the preset `resources/` directory available at runtime (set via
-`ORCA_RESOURCES` or `-r`); the packaging step copies it to `package/resources`.
+You also need the preset `resources/` directory — a git submodule
+(`snapmaker-profiles`, checked out at `resources/profiles`) — available at
+runtime (set via `ORCA_RESOURCES` or `-r`). The repo tree already has the
+runtime layout, so you can point `ORCA_RESOURCES` at the repo's `resources/`
+directly; the packaging step copies it to `package/resources`.
 
 ## Build (ORCA_STATIC — the only mode)
 
-The `CMakeLists.txt` supports two modes:
+```bash
+git clone https://github.com/iesteem/orca-slice-engine.git
+cd orca-slice-engine
+git submodule update --init
 
 # 1. Generate cmake/StaticConfig.cmake from a built OrcaSlicer tree
 ORCA_ROOT=/path/to/OrcaSlicer scripts/gen_static_libs.sh
@@ -53,18 +60,38 @@ cmake -S . -B build-static -DORCA_STATIC=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build-static -j
 ```
 
-Output: `build-static/orca-slice-engine` — a single static executable with no
-runtime `.so`/`.dll` dependencies beyond the system libc.
+Output: `build-static/orca-slice-engine` — a single static executable. All engine
+and third-party libraries are baked in; the only runtime `.so` dependencies are
+the standard system libraries (libstdc++, libgcc_s, libc, libm, libz, libexpat,
+libfontconfig, ld-linux — 8 `NEEDED` entries per `readelf -d`).
 
 ## Run
 
 ```bash
-export ORCA_RESOURCES=/path/to/OrcaSlicer/resources   # or pass -r <dir>
+export ORCA_RESOURCES="$(pwd)/resources"   # repo tree works as-is; or package/resources after packaging
 ./build-static/orca-slice-engine model.3mf -v
 ```
 
 The preset `resources/` directory must be available at runtime (via
 `ORCA_RESOURCES` or `-r`).
+
+## Updating the presets submodule
+
+The parent repo pins `resources/profiles` to a specific commit of
+`snapmaker-profiles`. To advance the pin to a newer version:
+
+```bash
+cd resources/profiles
+git fetch origin
+git checkout origin/main        # or a specific commit / tag
+cd ../..
+git add resources/profiles      # stages the new gitlink (pinned commit)
+git commit -m "chore: bump snapmaker-profiles to <version>"
+```
+
+The new preset version takes effect for everyone once that parent-repo
+commit lands; fresh clones pick it up automatically via
+`git submodule update --init`.
 
 ## CLI Reference
 
@@ -95,7 +122,7 @@ runtime DLL to "swap":
 ```
 ┌────────────────────────────────────────────┐
 │  your repo (main.c + engine C++ sources)    │
-│  depends on: slic3r_c_api.h (7 C functions) │
+│  depends on: slic3r_c_api.h (8 C functions) │
 ├────────────────────────────────────────────┤
 │  slic3r_c_api.h   ← ABI boundary           │  ← if stable, no recompile needed
 ├────────────────────────────────────────────┤
@@ -136,6 +163,7 @@ The C API is designed to be ABI-stable, so most minor updates only need steps 1�
 | `slic3r_version()` | Version string |
 | `slic3r_cancel(ctx)` | Async cancellation |
 | `slic3r_is_cancelled(ctx)` | Check cancellation flag |
+| `slic3r_get_last_stats(ctx, out, size)` | Full (never-truncating) JSON stats from the last slice |
 
 See `src/slic3r_c_api.h` for full documentation.
 

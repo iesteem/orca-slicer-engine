@@ -200,7 +200,12 @@ std::string build_statistics_json(const SliceOutputStats& stats, const std::stri
     for (const auto& plate : stats.plates)
     {
         ordered_json pj;
-        pj["plate_id"] = plate.plate_id + 1;
+        // Plate number (1-based), named "id" to match filaments[].id below.
+        // Two distinct number spaces share the key name — do not confuse:
+        // plates[].id = plate index in the file; filaments[].id = filament
+        // slot (gcode T number + 1). issues[].plate_id keeps its descriptive
+        // name (foreign key, not element identity; -1 = global issue).
+        pj["id"] = plate.plate_id + 1;
         pj["success"] = plate.success;
 
         if (!plate.issues.empty())
@@ -223,6 +228,18 @@ std::string build_statistics_json(const SliceOutputStats& stats, const std::stri
                 ordered_json fdj;
                 fdj["id"] = detail.id + 1;
                 fdj["type"] = detail.type;
+                // Flow type declaration ("standard" / "high_flow"), inserted
+                // right after type per the App contract. Always present on
+                // success — missing/out-of-range snapshots already collapsed
+                // to "standard" at the assembly site (SliceEngineOutput.cpp join).
+                fdj["volume_type"] = detail.volume_type;
+                // Support-material declaration (bool). Always present on
+                // success — same collapse-at-assembly semantics as
+                // volume_type (missing/out-of-range slots collapse to false).
+                // Declaration layer: the preset declaration, NOT evidence
+                // that support was extruded (that is support_free, gcode
+                // actual layer).
+                fdj["is_support"] = detail.is_support;
                 fdj["color"] = detail.color;
                 fdj["used_g"] = round2(detail.used_g);
                 fdj["used_mm"] = round2(detail.used_m * 1000.0);

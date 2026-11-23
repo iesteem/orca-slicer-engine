@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <map>
 #include <set>
 #include <string>
@@ -17,14 +18,13 @@
 #include "libslic3r/Semver.hpp"
 
 #include "Types.hpp"
+#include "ValidateClassify.hpp"
 
 struct EngineConfig
 {
     std::string input_file;
     std::string output_base; // -o value, empty = auto-derive from input name
-    int plate_id = 0; // 0 = all plates
     OutputFormat format = OutputFormat::GCODE_3MF;
-    bool single_plate = false;
     std::string temp_dir; // temp directory for intermediate gcode files
     int timeout_seconds = 0; // 0 = no timeout; cloud service sets based on file size
     int max_size_mb = 200; // 0 = no limit; max input file size in megabytes
@@ -62,13 +62,20 @@ struct PlateSliceResult
     bool support_generated = false;
     bool has_postprocess_warning = false;
     double total_used_filament = 0.0;
-    double total_cost = 0.0;
     std::map<size_t, double> filament_volumes; // per extruder
     std::vector<std::string> filament_colours; // colours actually used (matches G-code header)
     std::vector<std::string> filament_types;   // types actually used (matches G-code header)
     std::vector<double> nozzle_diameters;      // nozzle diameters actually used (matches what slicer used)
     std::vector<double> filament_diameters;    // filament diameters actually used (matches G-code generation)
     std::vector<double> filament_densities;    // filament densities actually used (matches G-code generation)
+    std::vector<int> filament_volume_types;    // per-slot flow type declaration (FilamentVolumeType raw
+                                               // ints, post-apply print.config(); same value get_config_idx
+                                               // reads and the "; filament_volume_type" header echoes)
+    std::vector<unsigned char> filament_is_supports; // per-slot support-material declaration (raw
+                                               // 0/1 bytes as ConfigOptionBools stores them,
+                                               // post-apply print.config(); same value the runtime
+                                               // consumers read and the "; filament_is_support"
+                                               // header echoes)
     std::vector<Issue> issues; // collected issues for this plate
 };
 
@@ -104,20 +111,21 @@ public:
     // checks, no slicing, no export. Intended for config-only inspection / cloud
     // preflight: after it returns, m_config holds the substitution result and is
     // readable via config(). Returns false on any failure in the prefix (same
-    // per-step error handling as run()). The call sequence MUST stay in sync
-    // with the prefix of run(); see SliceEngine.cpp.
+    // per-step error handling as run()). The config prefix is shared with run()
+    // and run_geometry_preprocess_only() via run_config_and_preset_prefix().
     bool run_preset_substitution_only();
 
     // Run the preset-substitution prefix AND the geometry-half preprocessing
-    // prefix of run() (ensure_presets_available, validate_input, run_geometry_checks,
-    // bake_instance_z_into_mesh, assign_arrange_order, setup_extruder_params),
-    // then stop — no slicing, no
+    // prefix of run() (ensure_presets_available, validate_input, then
+    // run_geometry_prefix: run_geometry_checks, bake_instance_z_into_mesh,
+    // assign_arrange_order, setup_extruder_params), then stop — no slicing, no
     // export. Intended for integration testing the geometry preprocessing
     // stages: after it returns, m_model holds the post-preprocessing geometry
     // (Z baked into mesh, arrange_order assigned) and is readable via model().
     // Returns false on any failure in the prefix (same per-step error handling
-    // as run()). The call sequence MUST stay in sync with run(); see
-    // SliceEngine.cpp.
+    // as run()). The config prefix is shared with run() and
+    // run_preset_substitution_only() via run_config_and_preset_prefix(); the
+    // geometry stages via run_geometry_prefix().
     bool run_geometry_preprocess_only();
 
     // Read-only access to the merged config (final after the
@@ -182,6 +190,35 @@ public:
 private:
     // --- Pipeline stages (in call order) ---
 
+    // Shared 7-step config/preset prefix of run() / run_preset_substitution_only()
+    // / run_geometry_preprocess_only(): load_3mf → validate_printer_model →
+    // collect_config_warnings → load_system_presets → ensure_presets_available →
+    // apply_preset_substitution → normalize_loaded_config. The three entry
+    // points previously duplicated this sequence verbatim ("MUST stay in
+    // sync" comments); it lives here once now. Failure contract: returns
+    // false WITHOUT stamping statistics — the entry points' exit contracts
+    // differ (rc / m_any_error), so each caller does
+    // `if (!run_config_and_preset_prefix()) { build_statistics(); return false; }`.
+    bool run_config_and_preset_prefix();
+
+    // Shared geometry-half stages of run() / run_geometry_preprocess_only():
+    // run_geometry_checks → bake_instance_z_into_mesh → assign_arrange_order →
+    // setup_extruder_params. Mutates m_model in place and appends geometry
+    // issues to m_stats. Throws whatever the stages throw — each entry point
+    // catches and reports with its own stage wording (record_pipeline_exception
+    // below), so no catch lives here.
+    void run_geometry_prefix();
+
+    // Shared catch-path reporter for the pipeline entry points: log, set
+    // m_any_error + EXIT_SLICING_ERROR, and push INTERNAL_ERROR (e != nullptr,
+    // the catch(std::exception&) tier) or INTERNAL_FATAL (catch(...) tier).
+    // stage_log names the stage in log lines and the INTERNAL_FATAL message
+    // ("slicing pipeline" / "geometry preprocessing"); stage_msg is the
+    // fragment embedded in the INTERNAL_ERROR message ("slicing" /
+    // "geometry preprocessing"). Both texts are byte-identical to the
+    // pre-extraction catch blocks — they are JSON-visible; do not reword.
+    void record_pipeline_exception(const char* stage_log, const char* stage_msg, const std::exception* e);
+
     // Load and validate the input .3mf file. Populates m_model, m_config, and
     // m_plate_data on success. Returns false if load or validation fails.
     bool load_3mf();
@@ -206,6 +243,18 @@ private:
     // issues. Does NOT throw and does NOT return; the caller decides whether
     // to propagate via return false.
     void record_stage_error(int exit_type, const std::string& code, const std::string& msg);
+
+    // The bare failure pair shared by every error path (smell C2):
+    // m_any_error = true + numeric-ratchet set_error_type. Sites that must
+    // NOT escalate an already-set code still hand-write the guard (see
+    // finalize_output — PREPROCESS(6) numerically outranks SLICING(4)).
+    void mark_stage_failure(int exit_type);
+
+    // Plate-scoped triplet form: the site-specific log line stays at the call
+    // site, then mark_stage_failure + push to m_stats.issues. Deliberately
+    // does NOT write m_stats.error_message — only the global overload above
+    // owns that JSON-visible field.
+    void record_stage_error(int exit_type, Issue issue);
 
     // Check that the printer model in the config matches a supported Snapmaker
     // model. Returns false and sets an error if the model is unknown.
@@ -237,6 +286,25 @@ private:
     // rename map is not populated on the engine's preset-load path).
     static const Slic3r::Preset* find_official_by_name(const Slic3r::PresetCollection& collection,
                                                        const std::string& name);
+
+    // Project-waypoint lookup: exact-name match in the 3MF-embedded preset
+    // list (m_project_presets) restricted to one preset type. The "project"
+    // half of the official-substitution walks — resolve_filament
+    // (TYPE_FILAMENT) and find_official_process_preset (TYPE_PRINT) each
+    // carried their own copy of this loop until it landed here (smell C3,
+    // 2026-11-06). Embedded presets are chain waypoints only, never applied
+    // wholesale. Returns a mutable Preset* — pointer copies out of a const
+    // method are fine; read-only callers assign straight to const Preset*.
+    Slic3r::Preset* find_project_preset(const std::string& name, Slic3r::Preset::Type type) const;
+
+    // Shared tail of emit_validate_warning / emit_validate_error (smell C3):
+    // build the final message (cls.fixed_message verbatim when set, else
+    // raw_text + opt_hint), fill the canned suggestion for the two
+    // fixed-suggestion codes, push the Issue at the classified level, and set
+    // m_any_error + exit type when escalated to error. Does NOT touch
+    // m_stats.error_message — neither did the duplicated tails it replaced.
+    void push_classified_issue(int plate_id, const orca::ExceptionClassification& cls, const std::string& raw_text,
+                               const std::string& obj_name, const std::string& opt_hint);
 
     // Strip all user-supplied content from m_config: G-code keys (machine +
     // process + filament level), user-authored text (printer_notes /
@@ -355,7 +423,7 @@ private:
      * output fallback behavior in bbs_3mf.cpp:5951.
      *
      * Called from run() after load_3mf and before process_plate
-     * (SliceEngine.cpp:212). At that point the backup_path temp directory
+     * (SliceEngineGeometry.cpp). At that point the backup_path temp directory
      * still exists.
      *
      * @note Does NOT throw. All allocation failures (std::bad_alloc from
@@ -393,10 +461,9 @@ private:
     // per-plate loop.
     void resolve_output_path();
 
-    // Drive the per-plate slicing loop over the requested plate set:
-    // single-plate mode (CLI plate_id) processes exactly that plate,
-    // otherwise every plate in the 3MF. Results accumulate in
-    // m_plate_results via process_plate.
+    // Drive the per-plate slicing loop over every plate in the 3MF (plate
+    // selection removed 2026-11-11; the engine always slices all plates).
+    // Results accumulate in m_plate_results via process_plate.
     void process_requested_plates();
 
     // Run the full slicing pipeline for a single plate: filter instances, check
@@ -513,8 +580,17 @@ private:
     Slic3r::DynamicPrintConfig prepare_merged_config_for_plate(int plate_id);
 
     // Run Print::validate and classify all resulting warnings and errors into
-    // m_stats.issues. Returns false if any validation error is fatal.
+    // m_stats.issues, then run the independent config checks below — ALL
+    // checks execute and ALL errors are collected (none short-circuits the
+    // rest; requirement 2026-11-03: the JSON must carry every preprocessing
+    // validation error). Returns false if any collected error is fatal.
     bool run_validation(int plate_id, Slic3r::Print& print);
+
+    // The three config-only checks (print_sequence, filament bed rules,
+    // temperature mixing). Independent of each other and of Print::validate's
+    // outcome: every check runs even after one fails, so their issues all
+    // land in m_stats.issues. Aggregate pass/fail is returned.
+    bool run_config_checks(int plate_id, Slic3r::Print& print);
 
     // Refine a StringObjectException of type FILAMENT_NOT_MATCH_BED_TYPE by
     // substituting the user-friendly filament alias into the message text.

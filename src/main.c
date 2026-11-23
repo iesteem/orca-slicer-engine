@@ -112,8 +112,15 @@ int main(int argc, char* argv[])
     const char* json_output = NULL;
     const char* format      = "gcode.3mf";
     int         verbose     = 0;
-    int         timeout_sec = 0;
-    int         max_size_mb = 0;
+    /* -1 = flag absent (key omitted from params_json, engine applies its
+     * defaults: 200 MB cap / no timeout). 0 = flag explicitly passed
+     * ("no limit" per -h) and MUST reach the engine — the old 0-init +
+     * "> 0" emit gates dropped an explicit --max-size 0, silently turning
+     * the documented "no limit" into the engine's 200 MB default cap
+     * (smell A1, 2026-11-06). parse_int_opt rejects negatives, so -1 can
+     * only mean "absent". */
+    int         timeout_sec = -1;
+    int         max_size_mb = -1;
     const char* cancel_file = NULL;
     int         keep_failed_gcode3mf = 0;
 
@@ -179,16 +186,17 @@ int main(int argc, char* argv[])
         }
         else if (!strcmp(argv[i], "-p") || !strcmp(argv[i], "--plate"))
         {
-            /* Removed 2026-09-30: the CLI always slices all plates. Unlike
-             * other unknown options (silently ignored), -p is rejected
-             * explicitly: honoring-by-ignoring would silently widen a
+            /* Removed 2026-09-30: the CLI always slices all plates. Rejected
+             * explicitly (as every unknown option has been since 2026-11-06,
+             * smell batch 2 A3): honoring-by-ignoring would silently widen a
              * single-plate request to all plates (10x work, different
-             * artifact name and exit code). Plate selection remains
-             * available via the C API params_json "plate_id" key. */
+             * artifact name and exit code). The C API params_json "plate_id"
+             * key followed suit on 2026-11-11 (values > 0 rejected) — plate
+             * selection no longer exists on any entry point. */
             fprintf(stderr, "Error: option -p/--plate has been removed; "
                             "the engine always slices all plates "
-                            "(plate selection remains available via the "
-                            "C API params_json \"plate_id\" key)\n");
+                            "(the C API params_json \"plate_id\" key is "
+                            "likewise restricted to 0 = all plates)\n");
             return 1;
         }
         else if (!strcmp(argv[i], "-f") || !strcmp(argv[i], "--format"))
@@ -216,6 +224,19 @@ int main(int argc, char* argv[])
              * "Default: auto-derived" (aligned 2026-10-19, P-28). */
             if (i + 1 < argc && argv[i+1][0] != '-')
                 json_output = argv[++i];
+        }
+        else if (argv[i][0] == '-')
+        {
+            /* Unknown option: reject (2026-11-06, smell batch 2 A3). The old
+             * fall-through silently ignored unknown flags, so callers passing
+             * removed options (e.g. --skip-preset-substitution, removed
+             * 2026-09-29) or typos got a normal all-plates slice with exit 0
+             * and never noticed. Breaking change for callers that relied on
+             * silent tolerance — every option must now be known. Non-dash
+             * arguments without a .3mf extension are still ignored; input
+             * selection is unchanged. */
+            fprintf(stderr, "Error: unknown option '%s'. Use -h for help.\n", argv[i]);
+            return 1;
         }
         else if (argv[i][0] != '-')
         {
@@ -310,9 +331,12 @@ int main(int argc, char* argv[])
     if (pos >= 0) pos = append_json_str(params, pos, sizeof(params), log_file);
     if (pos >= 0) pos = appendf(params, pos, sizeof(params), ",\"json_output_path\":");
     if (pos >= 0) pos = append_json_str(params, pos, sizeof(params), json_output);
-    if (pos >= 0 && timeout_sec > 0)
+    /* >= 0: an explicit 0 ("no limit") is a real value and must be emitted
+     * (see the sentinel comment above); absent flags stay -1 and omit the
+     * key so the engine defaults apply. */
+    if (pos >= 0 && timeout_sec >= 0)
         pos = appendf(params, pos, sizeof(params), ",\"timeout_seconds\":%d", timeout_sec);
-    if (pos >= 0 && max_size_mb > 0)
+    if (pos >= 0 && max_size_mb >= 0)
         pos = appendf(params, pos, sizeof(params), ",\"max_size_mb\":%d", max_size_mb);
     if (pos >= 0 && cancel_file && cancel_file[0])
     {
@@ -329,22 +353,34 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    /* Slice */
-    char stats[32768] = {0};
-    int rc = slic3r_slice(ctx, input_3mf, output, params, stats, sizeof(stats));
+    /* Slice. stats_out is NULL: the report is fetched whole below via the
+     * two-call slic3r_get_last_stats() accessor (smell batch 2 E3,
+     * 2026-11-06). The old fixed 32 KiB stack buffer was silently truncated
+     * by the C API (memcpy at stats_size-1, no marker) — multi-plate
+     * reports outgrow it. */
+    int rc = slic3r_slice(ctx, input_3mf, output, params, NULL, 0);
+
+    /* Exact-size heap buffer: probe, allocate, fetch. Empty report before
+     * the first slice yields need==1; malloc failure just skips the echo. */
+    size_t stats_need = slic3r_get_last_stats(ctx, NULL, 0);
+    char* stats = stats_need ? (char*)malloc(stats_need) : NULL;
+    if (stats)
+        slic3r_get_last_stats(ctx, stats, stats_need);
 
     if (rc != SLIC3R_OK)
     {
         fprintf(stderr, "Slice failed (code %d): %s\n", rc, slic3r_get_error(ctx));
+        free(stats);
         slic3r_destroy(ctx);
         return rc;
     }
 
-    if (verbose && stats[0])
+    if (verbose && stats && stats[0])
     {
         printf("Stats: %s\n", stats);
     }
 
+    free(stats);
     slic3r_destroy(ctx);
     return 0;
 }

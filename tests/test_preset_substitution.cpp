@@ -32,6 +32,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <algorithm>
 #include <vector>
 
 #include "libslic3r/Config.hpp"       // DynamicPrintConfig, ConfigOptionStrings, ForwardCompatibilitySubstitutionRule
@@ -360,15 +361,34 @@ TEST_CASE("Truncated per-filament vectors normalized to slot count", "[integrati
     REQUIRE(fsi);
     REQUIRE(fsi->values.size() == 4);
 
-    // The six truncated vectors must be normalized back to the slot count
-    // (nozzle_temperature* are flow-variant keys: sizing is their fix, their
-    // values are never per-slot overwritten).
-    for (const char* key : {"filament_type", "filament_diameter", "filament_colour",
-                            "nozzle_temperature", "nozzle_temperature_initial_layer",
-                            "cool_plate_temp"})
+    // The six truncated vectors must be normalized back to the slot count.
+    // Flat per-slot keys: exactly 4. Flow-variant keys (nozzle_temperature*)
+    // are SEGMENTED after P-35 S2 (overwrite_flow_variant_segment rewrites
+    // this slot's segment from the official preset): their length is the sum
+    // of the substituted presets' declared variant counts — the same layout
+    // desktop full_fff_config composes — not the flat slot count.
+    std::vector<int> expected_steps;
+    for (size_t i = 0; i < fsi->values.size(); ++i)
+    {
+        const Preset* f = bundle->filaments.find_preset(fsi->values[i], false);
+        const auto* supp = f ? f->config.option<ConfigOptionStrings>("filament_flow_support") : nullptr;
+        expected_steps.push_back((supp && !supp->values.empty()) ? static_cast<int>(supp->values.size()) : 1);
+    }
+    const auto* steps = mc.option<Slic3r::ConfigOptionInts>("filament_flow_step_size");
+    REQUIRE(steps);
+    CHECK(steps->values == expected_steps);
+    size_t composed_len = 0;
+    for (int v : expected_steps)
+        composed_len += static_cast<size_t>(std::max(1, v));
+    for (const char* key : {"filament_type", "filament_diameter", "filament_colour", "cool_plate_temp"})
     {
         INFO("key " << key);
         CHECK(vector_opt_length(mc, key) == 4);
+    }
+    for (const char* key : {"nozzle_temperature", "nozzle_temperature_initial_layer"})
+    {
+        INFO("key " << key);
+        CHECK(vector_opt_length(mc, key) == composed_len);
     }
 
     // run_preset_substitution_only also runs normalize_loaded_config, so the
@@ -436,6 +456,45 @@ TEST_CASE("Oversized per-filament vectors shrunk to slot count", "[integration][
         CHECK(m->values.size() == 16);
 }
 
+// Odd-length flush_volumes_vector parity repair (SliceEngine.cpp review
+// 2026-11-05; unit-level red→green in test_flush_volumes.cpp). A crafted 3MF
+// config block reaches normalize_flush_volumes_matrix with 13 entries: the
+// pre-fix pad/shrink loops step by two, so an odd length can never land on
+// the 2n invariant — it exits at 2n-1 and the matrix rebuild reads
+// filaments[2i+1] one past the end (UB). The guard drops the dangling
+// half-pair first. Fixture: u1_preset_test_oversized.3mf with only
+// flush_volumes_vector stretched to 13 entries (matrix stays 6x6).
+TEST_CASE("Odd-length flush_volumes_vector repaired to whole pairs", "[integration][preset]")
+{
+    Slic3r::set_resources_dir(kResources);
+    Slic3r::set_data_dir(kResources);
+
+    EngineConfig cfg;
+    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/flush_vector_odd_length.3mf";
+    cfg.temp_dir = "/tmp";
+
+    std::vector<std::string> temp_files;
+    SliceEngine engine(cfg, temp_files);
+    REQUIRE(engine.run_preset_substitution_only());
+
+    const DynamicPrintConfig& mc = engine.config();
+
+    const auto* fsi = mc.option<ConfigOptionStrings>("filament_settings_id");
+    REQUIRE(fsi);
+    REQUIRE(fsi->values.size() == 4);
+
+    // The parity invariant: exactly 2*4 entries. Pre-fix this lands at 7
+    // (2n-1) and the rebuild reads filaments[7] out of bounds.
+    if (const auto* v = mc.option<Slic3r::ConfigOptionFloats>("flush_volumes_vector"))
+        CHECK(v->values.size() == 8);
+
+    // Matrix rebuilt to 4x4 from the old 6x6 top-left block (all cells come
+    // from the old matrix — old_n=6 > n=4 — so no synthesized reads needed,
+    // but the size proves the rebuild ran with the repaired vector).
+    if (const auto* m = mc.option<Slic3r::ConfigOptionFloats>("flush_volumes_matrix"))
+        CHECK(m->values.size() == 16);
+}
+
 TEST_CASE("Official preset key sets are mutually exclusive across categories", "[integration][preset][diag]")
 {
     // The three substitution stages run in order printer -> filament -> process
@@ -447,7 +506,23 @@ TEST_CASE("Official preset key sets are mutually exclusive across categories", "
     // overlap in a way that would let that happen.
     auto bundle = load_official_bundle();
     const Preset* prn = bundle->printers.find_preset("Snapmaker U1 (0.4 nozzle)", false);
-    const Preset* fil = bundle->filaments.find_preset("Generic PLA", false);
+    // Filament lookup must be version-tolerant: the flat "Generic PLA" system
+    // preset was restructured by the 02.03.06.00 bundle into "@U1 base" +
+    // per-nozzle instantiations (hardcoding the old name made this test red
+    // on the presets bump). The base variant carries instantiation:"false"
+    // and never enters the loaded collection — pick the 0.4-nozzle
+    // instantiation instead (matches the fixture machine; its config is what
+    // the engine's filament stage reads). Mirrors find_process() below.
+    auto find_filament = [&]() -> const Preset* {
+        for (auto it = bundle->filaments.cbegin(); it != bundle->filaments.cend(); ++it) {
+            if (!it->is_system || !it->vendor || it->vendor->name != PresetBundle::SM_BUNDLE)
+                continue;
+            if (it->name.rfind("Generic PLA @U1 0.4 nozzle", 0) == 0)
+                return &*it;
+        }
+        return nullptr;
+    };
+    const Preset* fil = find_filament();
     // Use the same process name the engine resolved for the fixture (inherits[0]).
     REQUIRE(prn); REQUIRE(fil);
 

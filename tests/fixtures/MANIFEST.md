@@ -32,6 +32,8 @@
 | fixture | 判例 | md5 | 锚定行为 |
 |---|---|---|---|
 | 2c242c10f0e4b521.3mf (1.04MB) | P-08 | `3dba3d258052e3d4503bd1514d15ce77` | 擦塔位置超界 0.21mm → exit 7 TOOLPATH_OUTSIDE（未修复，修复后应转绿） |
+| bc053c0feb92b10c.3mf (4.6MB) | P-36 | `c93791fc498cc0ac28d03d6c5f50cbed` | 新版桌面端写盘 setting_id/filament_id 数组化 → load_from_json type_error.302 整配置弃载 → 误报 rc=6 "Printer model is missing"（printer_model="Snapmaker U1" 实际完好）；两键降为数组首元素即 rc=0。2026-10-28 从回收站救回入库（Downloads 原件当日被清理） |
+| fe47c91147985294.3mf (14MB) | P-37 | `c6dd39b5a2c07f41a3a6092979488c01` | Snapmaker_Orca-2.4.1 导出，SkullClamp 对象实例平移含字面 `"-nan(ind)"`（glibc strtod→NaN）+ 负体积残渣 parts=0 空 bbox → 旧代码 ±DBL_MAX 甩出构建体积，误报 BUILD_VOLUME_FULLY_OUTSIDE rc=6。护栏（df0fc2f）不改判该文件（残渣本身 Fully_Outside，修复走改文件三处同步删），契约=诊断：INSTANCE_OFFSET_NON_FINITE + OBJECT_Z_RANGE_INVALID 两条 warning 必须归因该对象（Case 36）。2026-11-04 从 Downloads 原件入库 |
 
 ## In-repo fixtures（tests/fixtures/）
 
@@ -50,6 +52,7 @@
 | geom_defects_cabin.3mf | 几何缺陷全 warning 不阻断（SELF_INTERSECT 等） |
 | slice_oob_fail.3mf / slice_too_high_oob_fail.3mf | e2e 越界/超高失败路径 |
 | u1_preset_test.3mf | 单对象单实例，Z-bake 分支命中 |
+| geom_nan_offset_reset_ok.3mf | P-37 翻绿路径（geom_above_bed_ok.3mf 解包重打包，仅 build item transform z 改字面 `"-nan(ind)"`，其余逐字节保留）：护栏把非有限偏移分量归零 → 立方体落床全切 rc=0 + INSTANCE_OFFSET_NON_FINITE warning；旧代码 z 域塌缩甩出构建体积，rc=0 不可达（Case 35） |
 
 ### 配置/预设组
 
@@ -61,6 +64,8 @@
 | hollow_embedded_preset_train_city.3mf | P-15 空壳内嵌预设 → exit 6 |
 | u1_preset_test_truncated.3mf | C3 短侧截断：u1_preset_test 派生，6 个 per-filament 向量（filament_type/diameter/colour/nozzle_temperature×2/cool_plate_temp）截 2/4，filament_settings_id 保 4 槽 → 修复后全部归 4、槽位值=官方（u1_preset_test.3mf 解包重打包，仅编辑 project_settings.config，几何逐字节不变） |
 | high_flow_whitelist.3mf | P-13 高流量生效 |
+| u1_spiral_zhop_repro.3mf (52KB) | P-35 生产原件（云任务 2033 现场输入原件入库，md5 `094551c8eca1a84892b6169563a42ac6`；与 ~/Downloads/7a6bf0803d68c312.3mf 同字节，源工程"高低流量混用-最大模型-极小模型-异常摆放.3mf"）：270mm 全床空壳立方体 ×2 盘 + 床外微模型 ×2 盘，SnapSpeed@U1×4，携带完整桌面组合 flow 数据（filament_z_hop_types=Slope×8、step_size=[2,2,2,2]、交错 flow_support、volume_type=[hf,hf,std,std]），机器基值 z_hop_types=Auto×4 → 修复前每立方体盘 1344 条 G3 P1 整圆（U1 固件拒打现场），修复后全盘零弧 + 无 SPIRAL_LIFT_NEAR_BOUNDARY 误报（用例 test_high_flow.cpp [zhop]） |
+| u1_spiral_zhop_nil.3mf (51KB) | P-35 S2 派生（u1_spiral_zhop_repro 改写 filament_z_hop_types=nil×8，其余 entry 逐字节保留，md5 `fbdc3a8a048034629569d22ee803e305`）："nil/旧值 flow 数据"输入类（旧版导出/转换工具/App 生成）——nil 整选项被 is_nil 门跳过 → 机器 Auto 获胜，P-35 修复在场仍 2696 条整圆（S2 类独立于 P-35 的实证）；S2 后官方段重写为 Slope×8 → 0 弧（用例 [zhop][nilvariant]） |
 | geom_above_bed_support_on.3mf | JSON 支撑标记对照（配置开但零生成）：geom_above_bed_ok.3mf 解包重打包，仅 model_settings.config 插入对象级 `enable_support=1`（几何逐字节不变）→ `Print::is_support_used` 对象级覆盖路径仍走通（输出 3mf 盘元数据 support_used=true），但立方体贴床自支撑零支撑挤出 → stats JSON `support_free=true` / `plates[].support_free=true`（判定源 2026-10-10 换为 gcode 实际层；字段当日由 support_required/support_used 改名翻转，原 2026-10-07 落地） |
 | geom_overhang_support_generated.3mf | JSON 支撑标记对照（真生成）：geom_above_bed_ok.3mf 解包重打包——对象网格替换为 T 形（立柱 13.5×13.5 从床起 + 顶帽 27×27，z 向重叠 1mm，16 顶点 24 三角形双盒网格）+ model_settings 对象级 `enable_support=1`；帽底 z=13.5 环形平底悬垂（0° < 默认阈值 30°）→ gcode 实际挤出支撑柱（实测含 `;TYPE:Support`）→ `support_free=false` / `plates[].support_free=false`（2026-10-10）。注：悬空实例 Z 造不出真支撑——ensure-on-bed 对单部件对象 `z_shift=-min_z` 贴床（SliceEngine.cpp bake_instance_z_into_mesh），故必须用真实悬垂几何 |
 | mixed_filament_used.3mf / mixed_filament_defined_unused.3mf | 混色耗材定义vs使用对照（生产样本入库，2026-10-08）：两者 mixed_filament_definitions 逐字节相同（4 物理+3 enabled 行→虚拟 5/6/7）；仅 used 样本的对象 extruder=5/6/7。used→`mixed_filament_used=true`+gcode 展开 T0-T3；unused→false。注：面片 paint_color 与高度换色通路两样本均无数据，未覆盖 |
@@ -69,6 +74,8 @@
 | layer_range_missing_height.3mf / layer_range_oob_filament.3mf | 高度换色恶意输入回归（geom_above_bed_ok.3mf 注入 layer_config_ranges.xml，2026-10-08）：missing_height 缺 layer_height 键，修复前 Slicing.cpp:184 null-deref SIGSEGV(rc139)，sanitize_layer_config_ranges 补全局默认后 rc=0+CONFIG_INVALID_LAYER_RANGE；oob_filament 携带 wall/sparse_infill_filament=5（>4 物理），libslic3r 静默 clamp 槽 1，引擎补告警并锁定 mixed_filament_used=false |
 | layer_range_valid_boundary.3mf | 正常 ranges 反告警（Case 31，2026-10-10 回归审查盲区②）：geom_above_bed_ok.3mf 注入完整边界 range——wall=1 首槽 / sparse_infill=4==num_physical 末槽（`>=` off-by-one 磁铁）/ solid_infill=0 合法默认 / layer_height 在 → 必须 rc=0 且零 CONFIG_INVALID_LAYER_RANGE，且 wall 槽与末槽有实测用量（ranges 真生效非空过）；同日 [filcount] multicolor 用例补内部值反告警断言 |
 | u1_preset_test_oversized.3mf | P-21 shrink 侧（2026-10-10 回归审查盲区①，normalize 唯一无锚定路径）：u1_preset_test_truncated 派生，5 个 pass-1 core 键（retraction_length/z_hop/wipe/filament_diameter/filament_colour）拉伸至 6、filament_settings_id 保 4 → normalize 后必须裁回 4、flush 36→16。注意 pass-2（Preset::filament_options）grow-only 不裁长向量是桌面 parity 设计，勿对 flow-variant 键（nozzle_temperature*）断 shrink |
+| flush_vector_odd_length.3mf | flush 奇长 parity 修复（2026-11-05 引擎审查，单元级锚 test_flush_volumes.cpp，集成锚 [integration][preset] "Odd-length flush_volumes_vector repaired to whole pairs"）：u1_preset_test_oversized.3mf 派生，仅 project_settings.config 的 flush_volumes_vector 拉伸至 13 项（全 "140"，矩阵保持 6×6=36，其余 12 个 entry CRC 逐字节一致）→ 修复前 pad/shrink 双循环步长为 2，奇数长度永远到不了 2n 不变式（止步 2n−1=7），矩阵重建读 filaments[2i+1] 越界（UB）；修复后尾随半对先丢弃 → vector=8、matrix=16。桌面端 GUI 恒写整对，无桌面 parity 可言 |
+| tool_height_custom_gcode_above.3mf | TOOL_HEIGHT_OUTSIDE 后处理触发源（Case 37，2026-11-11，md5 `644349b89d49426e76e92ddf88263959`）：geom_above_bed_ok.3mf python zipfile 整档重打包（内层 mesh 路径 立方体_2.model 与 BBS .rels 链逐字保留），仅**新增** `Metadata/custom_gcode_per_layer.xml`——type=4 Custom 标记 top_z=10 执行 `G1 Z271.5 F600` → moves max_z=271.5 vs printable_height 270.05（余量 1.45mm）→ rc=7 恰一条 TOOL_HEIGHT_OUTSIDE：object_name **空串**（erCustom 非挤出，h1 归因不喂）+ z_height=271.5 + 无 TOOLPATH_OUTSIDE（Z-only 不越床）。可达面注释：模型超高主路径被预处理 BUILD_VOLUME_TOO_HIGH 截走，z-hop 被 U1 retract_lift_below=269 封顶，本通道（模型级数据，不经预设替换）是唯一稳定触发源。依赖：云安全若剥离用户 G-code，此 fixture 将转红 |
 | cylinder_four_plate_mixed.3mf | 多盘混合成功/失败 |
 | wipe_tower_toolpath_outside.3mf | P-08 擦塔越界现象 |
 | wipe_tower_import_regen_ok.3mf | P-08 阳性对照：2c242c10f0e4b521 经 Orca「导入」重存（塔位 165/244.697→13/214.5 自动重生）→ exit 0 全成功。md5 `1fb1246b4f3d2aed4be0d58a70e17d58` |
@@ -105,9 +112,10 @@ pla_abs_tower_conflict_fail.3mf 的 diff 集记录）。
 ### 子目录
 
 `accuracy/ boundary/ build_volume/ build_volume_dir/ filament/ filement_count/
-file_validation/ gcode_security/ layer_height/ path_conflict/ printer_reject/
-print_sequence/ support/ temp_mode/ unsupported/` —— 与同名 test_*.cpp 一一对应
-（support/ 例外：用例在 test_c_api.cpp 的 [support] 家族），
+file_validation/ gcode_security/ layer_height/ multi_error/ path_conflict/
+printer_reject/ print_sequence/ support/ temp_mode/ unsupported/` —— 大多与同名
+test_*.cpp 一一对应（例外：support/ 用例在 test_c_api.cpp 的 [support] 家族；
+multi_error/ 用例在 test_slice_e2e.cpp Case 33/34 [collect_all]），
 各文件头部注释记录实测行为（断言忠于实测，非想当然）。
 
 ### 空盘行为组（C2 修复，2026-09-20）
@@ -118,7 +126,7 @@ print_sequence/ support/ temp_mode/ unsupported/` —— 与同名 test_*.cpp �
 
 | fixture | 盘构成 | 预期 |
 |---|---|---|
-| slice_empty_plate_skip.3mf | 盘1=立方体，盘2=空 | 多盘：rc=0、success=true、EMPTY_PLATE warning（归因盘2）、好盘正常打包；单盘（C API plate_id=2）：rc=6、success=false、零产物（Case 15/16） |
+| slice_empty_plate_skip.3mf | 盘1=立方体，盘2=空 | 多盘：rc=0、success=true、EMPTY_PLATE warning（归因盘2）、好盘正常打包（Case 15）。~~单盘（C API plate_id=2）：rc=6、success=false、零产物~~（2026-11-11 盘选择移除，Case 16 随之删除；零产物契约由 slice_all_plates_empty_fail.3mf / Case 17 承接） |
 | slice_all_plates_empty_fail.3mf | 两盘皆空 | rc=6、success=false、两条 EMPTY_PLATE 各归因其盘、零产物 + NO_PLATES_PRODUCED error（Case 17；P-23 Fix B）；2026-10-08 重生成（md5 `22b628d983847e41fe5aef2e7e602f8d`，build item 改 `printable="0"`）——P-23 几何重建上线后 printable="1" 立方体会被 enroll 进盘 1 翻绿，重生成保持零产物契约 |
 
 ### 盘成员缺失组（P-23 几何重建，2026-10-08）
@@ -157,6 +165,21 @@ slice_offgrid_sibling_ok.3mf 派生配方（Python zipfile 读改写，无现成
 ② `Metadata/model_settings.config` 在盘 1 `</plate>` 后追加无成员、无缩略图引用的盘 2 块（plater_id=2 + locked/filament_maps）
 ③ 其余 entry（含乱码本地文件名的 `3D/Objects/立方体_1.model`）逐字节保留——重打包会修复 zip 文件名编码，改变 fixture 特征
 
+### 多错误全收集组（前处理 collect-all，2026-11-03）
+
+来源：temp_mode/pla_abs_mixed_fail.3mf（457KB 基型）解包改造。共同改动：
+model_settings.config 盘块插 `<metadata key="print_sequence" value="by object"/>`
+（盘级通道才活得过 process 预设替换——project_settings 同键会被替换回默认，
+见 print_sequence 组；改键位置是本组制备的关键踩坑）。契约：前处理校验
+必须全收集——任一检查报错不得短路其余检查，JSON 携带该盘全部前处理
+错误（SliceEngine run_validation collect-all + 受谴责盘续跑 run_config_checks
++ patch_orphan_plate_issues 占位盘追加；用例 test_slice_e2e.cpp Case 33/34）。
+
+| fixture | 额外改动 | 预期 |
+|---|---|---|
+| multi_error/build_volume_by_object_temp_mix.3mf（388K，md5 `648484aef869f3a5e528c6fdb7504255`） | 立方体 build item transform 改 `1 0 0 0 10 0 0 0 1 250 136 15`（Y×10 跨床：8 顶点全在 270 方床外但 bbox 仍交盘格，P-24 几何重建不 drop） | rc=6；同盘三错全报 BUILD_VOLUME_OUTSIDE_XY + PRINT_BY_OBJECT_CAUTION + FILAMENT_TEMP_MIXING（旧代码 build-volume 失败即弃检，仅报第一条）；占位盘 plates[] 携带全部 3 条 error |
+| multi_error/validate_by_object_temp_mix.3mf（388K，md5 `b3b5c8ad6508481f560f4c55c1abbff2`） | 无（对象在床内） | rc=6；Print::validate 报 PRINT_VALIDATE_OBJECT_COLLISION_SEQ 后仍续跑 → 三错并存（旧代码 run_validation 在 validate 错误处提前返回，仅报第一条）；占位盘同样携带 3 条 |
+
 ### 支撑语义组（P-25 gcode-actual 判定，2026-10-13）
 
 来源：生产原件语义化改名入库（同一小船模型桌面双保存，支撑开关为唯一
@@ -170,3 +193,4 @@ geom_above_bed_support_on.3mf / geom_overhang_support_generated.3mf
 | support/boat_support_off.3mf (2.5M) | `c0c62d74927c85f4edb11fe86c90ead2` | 支撑关 → gcode 零支撑挤出 → JSON support_free=true（双层）+ 3MF support_used=false |
 | support/boat_support_on.3mf (2.5M) | `fa95509eede8ae2c326a274481762375` | 同一船、支撑开 → 真实生成支撑（采集时 ~1550 段 TYPE:Support，耗材 11.1g→19.1g）→ support_free=false + 3MF support_used=true |
 | support/cube_support_on.3mf (24K) | `3faae135b7689a45f14fe8ba7dc7b109` | 立方体开支撑但自支撑几何 → 零支撑体积 → support_free=true + support_used=false——钉死**配置层不参与判定**（P-25 判定源 = gcode 实际层） |
+| support/support_filament_per_plate.3mf (68K) | `918e5869c3e4b29fc86e33b568bf7d80` | 支撑耗材声明（2026-11-12）：filement_count/distinct_per_plate.3mf python zipfile 重打包，仅 project_settings.config 改两处（slot 2 预设名 → 官方 `Generic Support For PLA @U1 0.4 nozzle`（Case 1 直配，filament_is_support=1）+ 内嵌向量 `["0","1","0","0"]`），其余成员逐字节保留 → plates[].filaments[].is_support 声明层字段：盘 2 槽 2 true、盘 1/3/4 false（结构+发射+gcode 回显 `; filament_is_support = 0,1,0,0` 三层钉）；用例 test_filament_is_support.cpp |

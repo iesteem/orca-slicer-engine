@@ -4,7 +4,9 @@
  * (slic3r_c_api.h) — the layer the published CLI exe actually drives.
  *
  * Covers defects found in the 2026-09-16 full review:
- *   - #18  single_plate never wired: plate_id in params_json was ignored
+ *   - #18  single_plate wiring (historical): plate_id > 0 selected exactly
+ *          one plate until plate selection was REMOVED on 2026-11-11 — the
+ *          engine always slices all plates and plate_id > 0 is rejected
  *   - (N3) missing presets must fail cleanly, never SIGSEGV (P-09); the
  *          deprecated skip_preset_substitution JSON key must be ignored
  *   - (C)  parse_params accepted negative plate_id / timeout / max_size_mb
@@ -34,7 +36,9 @@
 
 #include "slic3r_c_api.h"
 
-#include "Types.hpp" // EXIT_PREPROCESS_ERROR
+#include "Types.hpp" // EXIT_PREPROCESS_ERROR / SliceOutputStats / Issue
+#include "JsonReport.hpp" // build_statistics_json (schema anchor test)
+#include "SliceEngine.hpp" // EngineConfig (A1 default anchor)
 
 static const char* kResources = ORCA_TEST_RESOURCES;
 // slic3r_create() expects the resources ROOT (it appends "/profiles"
@@ -92,11 +96,10 @@ std::string extract_3mf_text(const std::string& gcode_3mf_path, const std::strin
 } // namespace
 
 // ============================================================================
-// #18 single_plate wiring — plate_id > 0 in params_json must select exactly
-// one plate (engine-internal single_plate=true) and, with format "gcode",
-// write a single .gcode file instead of packaging every plate into one
-// .gcode.3mf. distinct_per_plate.3mf has 4 plates, so plate 1 genuinely
-// differs from all-plates mode.
+// #18 (historical) single_plate wiring — until 2026-11-11, plate_id > 0 in
+// params_json selected exactly one plate and, with format "gcode", wrote a
+// single .gcode file. Plate selection was removed that day (parity with the
+// CLI's removed -p/--plate): the test below now pins the rejection contract.
 // ============================================================================
 
 // ============================================================================
@@ -142,53 +145,37 @@ TEST_CASE("C API: resources_version echoes vendor profile version on failure exi
     restore_dirs();
 }
 
-TEST_CASE("C API: plate_id=1 + format=gcode slices one plate into a .gcode file", "[integration][capi][single_plate]")
+// Plate selection removed (2026-11-11): the engine always slices all plates,
+// mirroring the CLI's removed -p/--plate. The C API rejects plate_id > 0
+// outright (SLIC3R_ERR_ARGS) rather than honoring-by-ignoring — silently
+// widening a single-plate request to all plates would 10x the work and
+// change the artifact name and exit code. Until the removal, two tests here
+// pinned plate_id=1/2 single-plate slicing (and e2e Cases 5/6/16 the engine
+// side); the all-plates contract itself is pinned by the full-slice tests.
+TEST_CASE("C API: plate_id > 0 rejected — engine always slices all plates", "[integration][capi][validation]")
 {
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
-    const char* params = R"({"plate_id":1,"format":"gcode","log_path":"/tmp/orca_capi_p1.log"})";
+    const char* params = R"({"plate_id":1,"format":"gcode"})";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/filement_count/distinct_per_plate.3mf",
                           "/tmp/orca_capi_p1", params, stats, sizeof(stats));
 
-    REQUIRE(rc == SLIC3R_OK);
+    REQUIRE(rc == SLIC3R_ERR_ARGS);
 
-    // Exactly one plate in the stats output.
-    auto j = nlohmann::json::parse(stats);
-    REQUIRE(j["plates"].size() == 1);
-    REQUIRE(j["plates"][0]["plate_id"].get<int>() == 1);
+    // Rejection names the removal and the all-plates rule (mirrors the CLI
+    // -p message wording, test_cli.cpp).
+    std::string err = slic3r_get_error(ctx);
+    REQUIRE(err.find("removed") != std::string::npos);
+    REQUIRE(err.find("all plates") != std::string::npos);
 
-    // A .gcode file was written; no all-plates .gcode.3mf package.
-    REQUIRE(boost::filesystem::exists("/tmp/orca_capi_p1.gcode"));
-    REQUIRE(boost::filesystem::file_size("/tmp/orca_capi_p1.gcode") > 1000);
+    // Rejected before the engine ran: no stats JSON and no artifacts (the
+    // log sink is wired after parse_params, so no log either).
+    REQUIRE(stats[0] == '\0');
+    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_capi_p1.gcode"));
     REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_capi_p1.gcode.3mf"));
 
-    rm("/tmp/orca_capi_p1.gcode");
-    rm("/tmp/orca_capi_p1.json");
-    rm("/tmp/orca_capi_p1.log");
-    slic3r_destroy(ctx);
-    restore_dirs();
-}
-
-TEST_CASE("C API: plate_id=2 selects plate 2, not plate 1", "[integration][capi][single_plate]")
-{
-    slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
-    REQUIRE(ctx != nullptr);
-
-    const char* params = R"({"plate_id":2,"format":"gcode","log_path":"/tmp/orca_capi_p2.log"})";
-    char stats[32768] = {0};
-    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/filement_count/distinct_per_plate.3mf",
-                          "/tmp/orca_capi_p2", params, stats, sizeof(stats));
-
-    REQUIRE(rc == SLIC3R_OK);
-    auto j = nlohmann::json::parse(stats);
-    REQUIRE(j["plates"].size() == 1);
-    REQUIRE(j["plates"][0]["plate_id"].get<int>() == 2);
-
-    rm("/tmp/orca_capi_p2.gcode");
-    rm("/tmp/orca_capi_p2.json");
-    rm("/tmp/orca_capi_p2.log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -945,4 +932,127 @@ TEST_CASE("C API: keep_failed_gcode3mf debug hatch packages rc-7 artifact, contr
     rm("/tmp/orca_capi_ec_keep.log");
     slic3r_destroy(ctx);
     restore_dirs();
+}
+
+// ============================================================================
+// JSON report schema field-name anchors (2026-11-06, smell batch 2 A2).
+// The slic3r_c_api.h doc block had rotted into a pre-2.2.0 draft (claimed
+// plates[].index / time.total / filament.total_m / issue fields "object"
+// and "msg" — none exist). The rewritten header points HERE as its live
+// anchor: a field rename in JsonReport.cpp must fail this case, not a
+// customer parser. Drives build_statistics_json directly (pure function,
+// no slice). Also pins the EngineConfig 200 MB default that the CLI's
+// explicit --max-size 0 path exists to override (A1 companion).
+// ============================================================================
+TEST_CASE("capi: JSON report schema field names (anti-drift for header doc)", "[integration][capi]")
+{
+    SliceOutputStats stats;
+    stats.success = false;
+    stats.exit_code = 6;
+    stats.issues.push_back(make_error(GLOBAL_ISSUE, "PRINTER_MODEL_MISSING", "config rejected"));
+    {
+        SliceOutputStats::PlateStats failed;
+        failed.plate_id = 0; // storage is 0-based; JSON emits +1
+        failed.success = false;
+        failed.issues.push_back(
+            make_warning(0, "GEOM_SELF_INTERSECT", "msg", "cube[0]", "repair it"));
+        stats.plates.push_back(failed);
+    }
+    {
+        SliceOutputStats::PlateStats ok;
+        ok.plate_id = 1;
+        ok.success = true;
+        ok.print_time = 1234.5f;
+        ok.total_filament_g = 12.5;
+        ok.total_filament_m = 4.2;
+        SliceOutputStats::FilamentDetail fd;
+        fd.id = 0; // 0-based extruder slot; JSON emits id 1
+        fd.type = "PLA";
+        fd.color = "#FFFFFF";
+        fd.used_g = 12.5;
+        fd.used_m = 4.2;
+        ok.filament_details.push_back(fd);
+        stats.plates.push_back(ok);
+    }
+
+    const std::string doc = build_statistics_json(stats, "/tmp/anchor_out.gcode.3mf");
+    const nlohmann::json j = nlohmann::json::parse(doc);
+
+    SECTION("top-level keys")
+    {
+        for (const char* k : {"success", "exit_code", "error_code", "engine_version",
+                              "print_info_total", "issues", "plates"})
+        {
+            CAPTURE(k);
+            CHECK(j.contains(k));
+        }
+        CHECK(j["exit_code"].get<int>() == 6);
+        // error_code: comma-joined codes of error/serious_warning issues
+        CHECK(j["error_code"].get<std::string>() == "PRINTER_MODEL_MISSING");
+        // failure => output_file is "", never absent
+        CHECK(j["print_info_total"]["output_file"].get<std::string>().empty());
+        // >= 1 plate was processed => mixed_filament_used present
+        CHECK(j["print_info_total"].contains("mixed_filament_used"));
+        // unreadable vendor version => key absent (MISSING = unknown)
+        CHECK_FALSE(j.contains("resources_version"));
+    }
+
+    SECTION("issue object field names")
+    {
+        // global error: level/plate_id/object_name/z_height/code/message are
+        // always emitted; suggestion and layer only when non-default (empty
+        // here => absent)
+        const auto& iss = j["issues"][0];
+        for (const char* k : {"level", "plate_id", "object_name", "z_height", "code", "message"})
+        {
+            CAPTURE(k);
+            CHECK(iss.contains(k));
+        }
+        CHECK_FALSE(iss.contains("suggestion"));
+        CHECK_FALSE(iss.contains("layer"));
+        CHECK(iss["level"].get<std::string>() == "error");
+        CHECK(iss["message"].get<std::string>() == "config rejected");
+        CHECK(iss["object_name"].get<std::string>().empty());
+        // global issue: plate_id stays -1 (not shifted)
+        CHECK(iss["plate_id"].get<int>() == -1);
+
+        // plate-scoped warning carries the optional fields
+        const auto& piss = j["plates"][0]["issues"][0];
+        CHECK(piss["object_name"].get<std::string>() == "cube[0]");
+        CHECK(piss["suggestion"].get<std::string>() == "repair it");
+        CHECK(piss["level"].get<std::string>() == "warning");
+    }
+
+    SECTION("plate objects")
+    {
+        // plates[].id = 盘号 (renamed from plate_id); distinct number space
+        // from filaments[].id below (耗材槽号)
+        CHECK(j["plates"][0]["id"].get<int>() == 1); // 0-based slot 0 => 1
+        CHECK(j["plates"][0]["success"].get<bool>() == false);
+        // failed plate: no stats block, but its issues are attached
+        CHECK_FALSE(j["plates"][0].contains("print_time_seconds"));
+        CHECK(j["plates"][0]["issues"][0]["code"].get<std::string>() == "GEOM_SELF_INTERSECT");
+        // plate-scoped issue plate_id is shifted to 1-based
+        CHECK(j["plates"][0]["issues"][0]["plate_id"].get<int>() == 1);
+
+        CHECK(j["plates"][1]["id"].get<int>() == 2);
+        CHECK(j["plates"][1]["filaments"][0]["id"].get<int>() == 1); // 0-based slot => 1
+        for (const char* k : {"print_time_seconds", "print_time_formatted", "total_weight_g",
+                              "filaments", "model_thumbnail", "long_retraction_when_cut",
+                              "support_free"})
+        {
+            CAPTURE(k);
+            CHECK(j["plates"][1].contains(k));
+        }
+        CHECK(j["plates"][1]["print_time_seconds"].get<double>() == 1234.5);
+    }
+
+    SECTION("EngineConfig default max_size_mb is the documented 200")
+    {
+        // A1 companion: explicit --max-size 0 exists to override this
+        // default. If the default ever changes, revisit the main.c sentinel
+        // comment and the header's "ABSENT key" note.
+        EngineConfig cfg;
+        CHECK(cfg.max_size_mb == 200);
+    }
 }

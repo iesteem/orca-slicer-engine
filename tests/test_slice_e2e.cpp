@@ -74,37 +74,9 @@ std::unique_ptr<SliceRun> run_full(const char* fixture_path, const char* tag)
     return r;
 }
 
-// Variant of run_full that overrides the output format / single-plate / plate-id
-// (the 2-arg overload above hardcodes format=GCODE_3MF, single_plate=false).
-// The output_file extension mirrors generate_output_path() in Utils.cpp so
-// PathCleanup removes the file run() actually produced: single-plate GCODE
-// writes a ".gcode" file directly (SliceEngine.cpp:2733); every other combo
-// packages a ".gcode.3mf". Getting this wrong leaks a temp file and, via the
-// collision-suffix logic in Utils.cpp, mangles the path on the next run.
-std::unique_ptr<SliceRun> run_full(const char* fixture_path, const char* tag,
-                                   OutputFormat format, bool single_plate, int plate_id)
-{
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    auto r = std::make_unique<SliceRun>();
-    std::string base = std::string("/tmp/orca_test_") + tag;
-    const bool single_gcode = (single_plate && format == OutputFormat::GCODE);
-    r->output_file = base + (single_gcode ? ".gcode" : ".gcode.3mf");
-    r->cleanup = PathCleanup(r->output_file);
-
-    EngineConfig cfg;
-    cfg.input_file = fixture_path;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = base;
-    cfg.format = format;
-    cfg.single_plate = single_plate;
-    cfg.plate_id = plate_id;
-    r->engine = std::make_unique<SliceEngine>(cfg, r->temp_files);
-    r->engine->run();
-    return r;
-}
+// (A format/single-plate override overload of run_full lived here until plate
+// selection was removed on 2026-11-11 — the engine now always slices all
+// plates; the 2-arg overload above covers every case.)
 
 // Does the global issues list contain a given code at a given level?
 bool has_global_issue(const SliceOutputStats& s, const std::string& code, IssueLevel level)
@@ -238,86 +210,11 @@ TEST_CASE("Fully-below-bed model is auto-raised with an adjusted warning", "[int
 }
 
 // ============================================================================
-// Case 5 — Single-plate GCODE mode (run() lines 235-261). With single_plate=
-// true + format=GCODE, run() processes exactly one plate (plates_to_process =
-// [plate_id-1]), writes the G-code directly to m_output_path (a ".gcode" file,
-// NOT a ".gcode.3mf" package), and the package_output() gate at line 253
-// (which requires format==GCODE_3MF for single_plate) never fires. Verifies
-// the single-plate output path end-to-end, complementing the pure-function
-// generate_output_path unit tests in test_utils.cpp.
+// (Cases 5 and 6 covered single-plate GCODE mode and PLATE_NOT_FOUND until
+// plate selection was removed on 2026-11-11: the C API now rejects
+// plate_id > 0 (see test_c_api.cpp) and the engine always slices all plates.
+// Case numbers are anchors, not positions — the gap is intentional.)
 // ============================================================================
-TEST_CASE("Single-plate GCODE mode writes one .gcode, no .gcode.3mf", "[integration][slice][ok][single_plate]")
-{
-    // distinct_per_plate.3mf has 4 plates; requesting plate 1 (internal 0)
-    // genuinely differs from all-plates mode. Plate 0 is a clean single-extruder
-    // slice (see test_filament_count.cpp "distinct filament per plate").
-    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/filement_count/distinct_per_plate.3mf",
-                      "single_plate_gcode", OutputFormat::GCODE, /*single_plate=*/true, /*plate_id=*/1);
-
-    REQUIRE(r->engine->stats().success);
-    // Only the requested plate was processed.
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    const auto& plate = r->engine->stats().plates.front();
-    REQUIRE(plate.success);
-    // gcode_file mirrors m_output_path (assemble_plate_stats, SliceEngine.cpp:3378),
-    // which is the .gcode path, not a .gcode.3mf path.
-    REQUIRE(plate.gcode_file == "/tmp/orca_test_single_plate_gcode.gcode");
-
-    // Real slicing produced real filament/time (sign invariants only).
-    REQUIRE(plate.total_filament_g > 0.0);
-    REQUIRE(plate.print_time > 0.0f);
-
-    REQUIRE(!r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 0);
-
-    // The .gcode file is written directly by export_gcode (SliceEngine.cpp:2733).
-    const std::string gcode_path = "/tmp/orca_test_single_plate_gcode.gcode";
-    REQUIRE(boost::filesystem::exists(gcode_path));
-    REQUIRE(boost::filesystem::file_size(gcode_path) > 1000);
-
-    // No .gcode.3mf package: format != GCODE_3MF, so the package_output() gate
-    // at SliceEngine.cpp:253 does not fire for single_plate mode.
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_test_single_plate_gcode.gcode.3mf"));
-
-    // m_output_path was assigned inside the validate_input() block.
-    REQUIRE(r->engine->output_path() == gcode_path);
-}
-
-// ============================================================================
-// Case 6 — PLATE_NOT_FOUND early failure (run() lines 185-186 → validate_input
-// at 1490-1523). Requesting a plate_id beyond the fixture's plate count fails
-// BEFORE the slicing try-block: run() returns false at line 186, m_output_path
-// is never assigned (it lives at line 230, inside the try), and the
-// PLATE_NOT_FOUND issue is global (plate_id=-1) so patch_orphan_plate_issues
-// skips it (SliceEngine.cpp:3540 < 0 guard) — stats.plates stays EMPTY.
-// ============================================================================
-TEST_CASE("Out-of-range plate_id fails with PLATE_NOT_FOUND before slicing", "[integration][slice][fail][validation]")
-{
-    // 4-plate fixture; request plate 99 (well beyond range).
-    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/filement_count/distinct_per_plate.3mf",
-                      "plate_not_found", OutputFormat::GCODE, /*single_plate=*/true, /*plate_id=*/99);
-
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);  // EXIT_PREPROCESS_ERROR (Types.hpp:16)
-
-    // No plate was processed — the issue is global (plate_id=-1), so no
-    // placeholder plate is created. Indexing stats.plates would be UB.
-    REQUIRE(r->engine->stats().plates.empty());
-
-    REQUIRE(has_global_issue(r->engine->stats(), "PLATE_NOT_FOUND", IssueLevel::error));
-
-    // error_message embeds the plate number; match by substring, not exact equal.
-    REQUIRE(r->engine->stats().error_message.find("not found") != std::string::npos);
-
-    // Slicing never ran → no output of either kind.
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_test_plate_not_found.gcode"));
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_test_plate_not_found.gcode.3mf"));
-
-    // m_output_path is assigned at SliceEngine.cpp:230, inside the try-block
-    // that validate_input()'s failure skips — so output_path() is still empty.
-    REQUIRE(r->engine->output_path().empty());
-}
 
 // ============================================================================
 // Case 7 — All-or-nothing packaging suppression (run() lines 252-254). When a
@@ -429,13 +326,91 @@ TEST_CASE("Toolpath outside on 2-plate project: only offending plate flagged", "
     for (const auto& p : r->engine->stats().plates) {
         bool has_outside = false;
         for (const auto& iss : p.issues)
-            if (iss.code == "TOOLPATH_OUTSIDE" && iss.level == IssueLevel::error)
+            if (iss.code == "TOOLPATH_OUTSIDE" && iss.level == IssueLevel::error) {
                 has_outside = true;
+                // 2026-11-11 attribution (gcode-body verified): this fixture's
+                // offender is the wipe tower — Prime tower extrusions reach
+                // Y=275.2 vs bed Y max 271, while object extrusions stay
+                // inside (X<=215<270.5, Y<=196.5<271). Synthetic name: the
+                // tower is not a model object.
+                REQUIRE(iss.object_name == "wipe_tower");
+            }
         REQUIRE(p.toolpath_outside == has_outside);
         REQUIRE(p.success == !has_outside);
         if (has_outside) ++flagged;
     }
     REQUIRE(flagged == 1);
+}
+
+// ============================================================================
+// Case 11b — TOOLPATH_OUTSIDE with OBJECT attribution (立方体 skirt fixture).
+// Derived from a user-supplied single-cube U1 project (2026-11-11): the only
+// object "立方体" sits with its bbox INSIDE the bed (X[241,268] vs 270.5, so
+// the pre-slice build-volume check passes) while its 10-loop skirt extrudes
+// to X=274.67 — 4.2mm past the edge. Single extruder, no wipe tower: the
+// issue's object_name must come from the nearest-object attribution path,
+// not the erWipeTower role channel (which Case 11 above covers). Gcode-body
+// verified: skirt is the sole offender (brim_ears maxes at 270.39, walls at
+// 267.89). Fixture is transform-only repack of the original 3mf (inner mesh
+// path 立方体_1.model kept verbatim — BBS .rels chain references it).
+// ============================================================================
+TEST_CASE("Toolpath outside: object-owned skirt attributed to the object name", "[integration][slice][fail][toolpath]")
+{
+    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/toolpath_outside_object_skirt.3mf", "outside_object");
+
+    REQUIRE_FALSE(r->engine->stats().success);
+    REQUIRE(r->engine->exit_code() == 7);
+    REQUIRE(r->engine->stats().exit_code == 7);
+
+    REQUIRE(r->engine->stats().plates.size() == 1);
+    const auto& p = r->engine->stats().plates[0];
+    REQUIRE_FALSE(p.success);
+    REQUIRE(p.toolpath_outside);
+
+    int outside_issues = 0;
+    for (const auto& iss : p.issues)
+        if (iss.code == "TOOLPATH_OUTSIDE" && iss.level == IssueLevel::error)
+        {
+            ++outside_issues;
+            // Object attribution path: nearest object bbox names the owner
+            // of the offending skirt. One issue per plate is a contract
+            // invariant (error_code aggregation counts occurrences).
+            REQUIRE(iss.object_name == "立方体");
+        }
+    REQUIRE(outside_issues == 1);
+}
+
+// ============================================================================
+// Case 11c — TOOLPATH_OUTSIDE object attribution on the UNMODIFIED user 3mf
+// (left-edge variant, 2026-11-11). The original 立方体 project as delivered:
+// the cube sits at X[6.6,33.6] against the LEFT bed edge (X min 0.5) and its
+// own 10-loop skirt extrudes to X=-1.90 — 2.4mm outside. Byte-identical user
+// file (md5-verified against the source), zero repack — paired with 11b
+// (transform-only repack of the same model against the right edge) this also
+// guards the attribution path against repack-only artifacts. Gcode-body
+// verified during the package-2.2.1 delivery smoke run.
+// ============================================================================
+TEST_CASE("Toolpath outside: as-delivered user cube attributes object name (left edge)", "[integration][slice][fail][toolpath]")
+{
+    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/toolpath_outside_object_skirt_left.3mf", "outside_object_left");
+
+    REQUIRE_FALSE(r->engine->stats().success);
+    REQUIRE(r->engine->exit_code() == 7);
+    REQUIRE(r->engine->stats().exit_code == 7);
+
+    REQUIRE(r->engine->stats().plates.size() == 1);
+    const auto& p = r->engine->stats().plates[0];
+    REQUIRE_FALSE(p.success);
+    REQUIRE(p.toolpath_outside);
+
+    int outside_issues = 0;
+    for (const auto& iss : p.issues)
+        if (iss.code == "TOOLPATH_OUTSIDE" && iss.level == IssueLevel::error)
+        {
+            ++outside_issues;
+            REQUIRE(iss.object_name == "立方体");
+        }
+    REQUIRE(outside_issues == 1);
 }
 
 // ============================================================================
@@ -696,47 +671,19 @@ TEST_CASE("Multi-plate with one empty plate: benign skip, partial success", "[in
 }
 
 // ============================================================================
-// Case 16 — Single-plate mode requesting the EMPTY plate (plate_id=2 of
-// slice_empty_plate_skip.3mf). Pre-fix this was the C2 false-success: rc=0
-// with zero artifacts, no flag anywhere. Post-fix contract: run() returns
-// false, exit_code()=6 (zero-product guard in run(), placed after the
-// packaging gate so it never suppresses partial output), stats.success=false
-// with the canonical no-plates message, and the EMPTY_PLATE warning still
-// attributes the skip to the requested plate. No placeholder plate is
-// fabricated for the warning — the failure classification comes from the
-// zero-plate-results rule in finalise_statistics, not from the benign skip.
+// (Case 16 covered single-plate selection of an empty plate until plate
+// selection was removed on 2026-11-11. Its zero-product / EMPTY_PLATE
+// assertions live on in Case 15 (benign skip, all-plates) and Case 17
+// (all plates empty, zero-product exit 6).)
 // ============================================================================
-TEST_CASE("Requesting an empty plate: zero product fails with exit 6", "[integration][slice][fail][empty_plate]")
-{
-    // Pre-clean (stale-artifact trap): a leftover file would flip the
-    // exists() assertion below without this run producing anything.
-    boost::system::error_code ec;
-    boost::filesystem::remove("/tmp/orca_test_empty_plate_requested.gcode.3mf", ec);
-
-    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/slice_empty_plate_skip.3mf", "empty_plate_requested",
-                      OutputFormat::GCODE_3MF, /*single_plate=*/true, /*plate_id=*/2);
-
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);  // EXIT_PREPROCESS_ERROR (Types.hpp:16)
-    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
-
-    // The skip is attributed to the requested plate (0-based id 1).
-    REQUIRE(has_plate_issue(r->engine->stats(), 1, "EMPTY_PLATE", IssueLevel::warning));
-
-    // Warning-level orphan issues do not fabricate plate entries; the empty
-    // stats.plates is what drives error_message in finalise_statistics.
-    REQUIRE(r->engine->stats().plates.empty());
-    REQUIRE(r->engine->stats().error_message == "No plates completed successfully");
-}
 
 // ============================================================================
 // Case 17 — Multi-plate, ALL plates empty (slice_all_plates_empty_fail.3mf:
 // both <plate> blocks lack model_instance references AND the build item is
 // printable="0" — regenerated 2026-10-08, see P-23: with the geometric
 // membership rebuild live, a printable="1" cube would be enrolled onto plate
-// 1 and this case would flip to success). Same zero-product contract as
-// Case 16, plus per-plate attribution of every skip.
+// 1 and this case would flip to success). Same zero-product contract as the
+// removed Case 16, plus per-plate attribution of every skip.
 // ============================================================================
 TEST_CASE("All plates empty: zero product fails with exit 6 and both skips visible", "[integration][slice][fail][empty_plate]")
 {
@@ -1188,4 +1135,235 @@ TEST_CASE("Height range sanitize survives missing global layer_height key", "[in
     REQUIRE(boost::filesystem::exists(r->output_file));
 
     REQUIRE(has_global_issue(r->engine->stats(), "CONFIG_INVALID_LAYER_RANGE", IssueLevel::warning));
+}
+
+// ============================================================================
+// Case 33/34 — Preprocess validation collect-all (2026-11-03). Contract: the
+// JSON must contain EVERY preprocessing validation error, so a fatal error in
+// one check may no longer short-circuit the remaining independent checks.
+// Both fixtures are pla_abs_mixed_fail.3mf (temp_mode family) with the plate
+// block of model_settings.config carrying print_sequence="by object" (the
+// plate-level channel that survives process preset substitution — the same
+// mechanism as the print_sequence fixtures; the project_settings copy alone
+// is reverted by substitution and does NOT reach print.config()).
+//
+// Two short-circuit layers were removed:
+//   1. run_validation's early returns — a blocking Print::validate error
+//      (Case 34: OBJECT_COLLISION_SEQ) used to skip check_print_by_object /
+//      check_filament_bed_rules / check_filament_temp_mixing entirely.
+//   2. process_plate's build-volume abort (Case 33) — a condemned plate used
+//      to skip run_validation wholesale. Print::validate itself is still
+//      SKIPPED there on purpose (derived-error suppression: out-of-volume
+//      geometry is polluted input for the height/collision checks; see
+//      process_plate's condemned-branch comment).
+// Plus patch_orphan_plate_issues (D3): a failed plate's placeholder entry in
+// plates[] used to carry only its FIRST error issue; the rest stayed in the
+// global issues[] only. Subsequent same-plate orphans are now appended.
+// ============================================================================
+
+TEST_CASE("Build-volume failure still collects config-check errors", "[integration][slice][fail][collect_all]")
+{
+    // Cube y-scaled x10 (300mm) straddling the whole 270mm bed in Y, x kept
+    // inside the plate grid so membership keeps it: every vertex outside the
+    // bed polygon -> Partly_Outside -> BUILD_VOLUME_OUTSIDE_XY (blocking, the
+    // plate is condemned). Old behaviour: the two config errors below were
+    // never produced for this plate.
+    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/multi_error/build_volume_by_object_temp_mix.3mf", "collect_all_bv");
+
+    REQUIRE_FALSE(r->engine->stats().success);
+    REQUIRE(r->engine->any_error());
+    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
+
+    // Triple collection: build volume + by-object + temp mixing.
+    REQUIRE(has_plate_issue(r->engine->stats(), 0, "BUILD_VOLUME_OUTSIDE_XY", IssueLevel::error));
+    REQUIRE(has_plate_issue(r->engine->stats(), 0, "PRINT_BY_OBJECT_CAUTION", IssueLevel::error));
+    REQUIRE(has_plate_issue(r->engine->stats(), 0, "FILAMENT_TEMP_MIXING", IssueLevel::error));
+
+    // D3: the plate has no slice result, so its placeholder entry in plates[]
+    // must carry ALL its error issues, not just the first.
+    const SliceOutputStats::PlateStats* placeholder = nullptr;
+    for (const auto& p : r->engine->stats().plates)
+        if (p.plate_id == 0) { placeholder = &p; break; }
+    REQUIRE(placeholder != nullptr);
+    REQUIRE_FALSE(placeholder->success);
+    int placeholder_errors = 0;
+    for (const auto& iss : placeholder->issues)
+        if (iss.level == IssueLevel::error) ++placeholder_errors;
+    REQUIRE(placeholder_errors == 3);
+
+    // Condemned before slicing: no toolpath diagnostics may appear.
+    for (const auto& iss : r->engine->stats().issues) {
+        REQUIRE_FALSE(iss.code == "TOOLPATH_OUTSIDE");
+        REQUIRE_FALSE(iss.code == "TOOL_HEIGHT_OUTSIDE");
+    }
+}
+
+TEST_CASE("Validate-path error still collects config-check errors", "[integration][slice][fail][collect_all]")
+{
+    // Same two objects in-bed: Print::validate fires the blocking
+    // by-object clearance error. Old behaviour: run_validation returned at
+    // that point — PRINT_BY_OBJECT_CAUTION and FILAMENT_TEMP_MIXING were
+    // never produced. All three must now be reported together.
+    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/multi_error/validate_by_object_temp_mix.3mf", "collect_all_val");
+
+    REQUIRE_FALSE(r->engine->stats().success);
+    REQUIRE(r->engine->any_error());
+    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
+
+    REQUIRE(has_plate_issue(r->engine->stats(), 0, "PRINT_VALIDATE_OBJECT_COLLISION_SEQ", IssueLevel::error));
+    REQUIRE(has_plate_issue(r->engine->stats(), 0, "PRINT_BY_OBJECT_CAUTION", IssueLevel::error));
+    REQUIRE(has_plate_issue(r->engine->stats(), 0, "FILAMENT_TEMP_MIXING", IssueLevel::error));
+
+    // D3 for the normal path: validate errors orphan their plate too (no
+    // slice result), so the placeholder must again carry all three errors.
+    const SliceOutputStats::PlateStats* placeholder = nullptr;
+    for (const auto& p : r->engine->stats().plates)
+        if (p.plate_id == 0) { placeholder = &p; break; }
+    REQUIRE(placeholder != nullptr);
+    REQUIRE_FALSE(placeholder->success);
+    int placeholder_errors = 0;
+    for (const auto& iss : placeholder->issues)
+        if (iss.level == IssueLevel::error) ++placeholder_errors;
+    REQUIRE(placeholder_errors == 3);
+}
+
+// ============================================================================
+// Case 35/36 — P-37 Z-bake NaN guards (2026-11-04). Production context: a
+// Snapmaker_Orca-2.4.1 export serialized an instance translation as the
+// literal "-nan(ind)" (fe47c91147985294.3mf); glibc strtod parses it back to
+// NaN, which every magnitude guard and bbox merge in bake_instance_z_into_mesh
+// is blind to (NaN compares false), collapsing the object's z range and
+// flinging the mesh by ±DBL_MAX. Two guards landed in df0fc2f: Step 0 resets
+// non-finite offset components to 0 (INSTANCE_OFFSET_NON_FINITE) and an
+// unusable z range skips the sinking rule (OBJECT_Z_RANGE_INVALID).
+//
+// The two fixtures pin the two distinct outcomes:
+//   Case 35 — NaN on a HEALTHY object: the reset rescues the slice entirely
+//             (old code: no rc=0 was reachable — the mesh got flung out of
+//             the build volume by the collapsed z range).
+//   Case 36 — the production ORIGINAL: the guards do NOT flip it green. The
+//             residue object (parts=0 after its negative volumes were dropped
+//             at load) is Fully_Outside on its own empty bbox; the delivered
+//             fix repaired the FILE (object removed in three places), and
+//             "delete only the NaN" was proven insufficient. What the guards
+//             add here is diagnosis: both warnings must attribute the corrupt
+//             object instead of leaving the misleading build-volume error
+//             alone (old code reported exactly that, with nothing else).
+// ============================================================================
+
+TEST_CASE("NaN instance offset on healthy object is reset and slices", "[integration][slice][ok][nan_guard]")
+{
+    // geom_nan_offset_reset_ok.3mf = geom_above_bed_ok.3mf with the single
+    // build item's transform z replaced by the literal "-nan(ind)".
+    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/geom_nan_offset_reset_ok.3mf", "nan_offset_ok");
+
+    // The rescue path: offset z reset to 0, cube lands on the bed, full slice.
+    REQUIRE(r->engine->stats().success);
+    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(boost::filesystem::exists(r->output_file));
+
+    REQUIRE(has_global_issue(r->engine->stats(), "INSTANCE_OFFSET_NON_FINITE", IssueLevel::warning));
+
+    // Zero error-level issues at all (measured: only warnings, incl. the
+    // intentional below-bed note after the reset). Old code could not reach
+    // rc=0 on this input — the NaN-blind z range flung the mesh out of the
+    // build volume and condemned the plate.
+    for (const auto& iss : r->engine->stats().issues)
+        REQUIRE(iss.level != IssueLevel::error);
+}
+
+TEST_CASE("fe47 original: corrupt residue stays failed but diagnosable", "[integration][slice][fail][nan_guard]")
+{
+    // Production original (14M, md5 c6dd39b5a2c07f41a3a6092979488c01):
+    // NaN instance offset AND a negative-volume residue object whose volumes
+    // are all dropped at load (parts=0 → empty bbox). The plate legitimately
+    // fails — the guards must not mask a genuinely unprintable file — but the
+    // failure must carry the two guard warnings naming the corrupt object.
+    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/fe47c91147985294.3mf", "fe47_original");
+
+    REQUIRE_FALSE(r->engine->stats().success);
+    REQUIRE(r->engine->any_error());
+    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
+
+    // The genuinely-outside residue still reports the build-volume error.
+    REQUIRE(has_plate_issue(r->engine->stats(), 0, "BUILD_VOLUME_FULLY_OUTSIDE", IssueLevel::error));
+
+    // The diagnostic contract (old code: the error above was the ONLY signal):
+    // both guards fire and attribute the corrupt object.
+    REQUIRE(has_global_issue(r->engine->stats(), "INSTANCE_OFFSET_NON_FINITE", IssueLevel::warning));
+    REQUIRE(has_global_issue(r->engine->stats(), "OBJECT_Z_RANGE_INVALID", IssueLevel::warning));
+}
+
+// ============================================================================
+// Case 37 — TOOL_HEIGHT_OUTSIDE triggered via a custom G-code marker
+// (2026-11-11). Height violations normally never reach the post-processing
+// gate: three earlier layers absorb them —
+//   1. pre-process build-volume check (model bbox over printable_height ->
+//      BUILD_VOLUME_TOO_HIGH, named, plate condemned at exit 6),
+//   2. Print::validate (top slicing plane vs printable_height + 1e-4),
+//   3. z-hop is capped below the printable height on U1 official presets
+//      (retract_lift_below=269 gates every lift: hop tops out at 269.4 vs
+//      printable_height 270.05; GCodeWriter.cpp lift gate).
+// Config-key injection (z_hop / machine G-code / process keys) is equally
+// dead: the 3mf plate block is a 6-key whitelist and printer/process values
+// are wholesale-replaced by presets. What DOES reach the gate: model-level
+// custom G-code markers (Metadata/custom_gcode_per_layer.xml, type=4
+// Custom) — parsed at bbs_3mf.cpp, copied per plate at PrintApply.cpp:1503
+// and spliced verbatim into the layer change (GCode.cpp ";CUSTOM_CODE").
+//
+// tool_height_custom_gcode_above.3mf = geom_above_bed_ok.3mf repacked with
+// one marker: top_z=10 executes `G1 Z271.5 F600` -> moves max_z = 271.5 vs
+// printable_height 270.05 (1.45mm margin, preset-drift proof). gcode-body
+// verified: the move lands under ";CUSTOM_GCODE" right before the next
+// object segment.
+//
+// The attribution contract under test (this commit): the violation is
+// carried by a NON-extrusion, erCustom-tagged move — the h1 policy feeds
+// only extrusion moves to the attribution core, so object_name must stay
+// EMPTY (an honest "no object's extrusion is too tall" instead of naming
+// the nearest innocent object). z_height carries the measured max_z. And
+// the bed-outside gate must NOT fire: the move is Z-only, XY stays inside
+// the bed — locking the move-filter separation between the two checks.
+//
+// Repack note: python zipfile whole-archive copy (inner mesh path
+// 立方体_2.model verbatim — BBS .rels Target chain), one entry ADDED.
+// ============================================================================
+TEST_CASE("Tool-height outside via custom G-code: unattributable, single issue", "[integration][slice][fail][toolheight]")
+{
+    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/tool_height_custom_gcode_above.3mf", "tool_height_custom");
+
+    REQUIRE_FALSE(r->engine->stats().success);
+    REQUIRE(r->engine->exit_code() == 7);
+    REQUIRE(r->engine->stats().exit_code == 7);
+    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
+
+    REQUIRE(r->engine->stats().plates.size() == 1);
+    const auto& p = r->engine->stats().plates[0];
+    REQUIRE_FALSE(p.success);
+
+    int height_issues = 0;
+    for (const auto& iss : p.issues)
+    {
+        if (iss.code == "TOOL_HEIGHT_OUTSIDE" && iss.level == IssueLevel::error)
+        {
+            ++height_issues;
+            // Custom-G-code trigger: no object's EXTRUSION is too tall, so
+            // the attribution stays empty rather than guessing (h1 policy).
+            // One issue per plate is a contract invariant (error_code
+            // aggregation counts occurrences).
+            REQUIRE(iss.object_name.empty());
+            // 271.5 is exactly representable in float (the measured max_z
+            // type) and in double, so an exact compare is safe here.
+            REQUIRE(iss.z_height == 271.5);
+            REQUIRE(iss.message == "A G-code path goes beyond the max print height. "
+                                    "The object may not print correctly.");
+        }
+        // The move is Z-only: the bed-outside gate must not fire — locks the
+        // separation between the two post-processing checks.
+        REQUIRE(iss.code != "TOOLPATH_OUTSIDE");
+    }
+    REQUIRE(height_issues == 1);
 }
