@@ -306,10 +306,6 @@ void SliceEngine::process_requested_plates()
     }
 }
 
-// ============================================================================
-// Stage 5: Package output as gcode.3mf
-// ============================================================================
-
 void SliceEngine::set_error_type(int code)
 {
     if (code > m_error_type)
@@ -326,8 +322,4 @@ int SliceEngine::exit_code() const
     // has been generated and remains usable, so the exit code stays EXIT_OK.
     return EXIT_OK;
 }
-
-// ============================================================================
-// Stage 6: Build statistics for JSON output
-// ============================================================================
 

@@ -4,7 +4,7 @@
  * official-preset override of user G-code.
  *
  * The cloud engine strips user-supplied content for safety (strip_user_content,
- * SliceEngine.cpp:742). This file verifies the security-critical contracts
+ * SliceEnginePresets.cpp). This file verifies the security-critical contracts
  * end-to-end:
  *   - post_process (shell-command RCE vector) is fully cleared, even when the
  *     fixture carries hostile payloads (reverse-shell / netcat backdoors).

@@ -203,7 +203,8 @@ TEST_CASE("Fully-below-bed model is auto-raised with an adjusted warning", "[int
     REQUIRE(boost::filesystem::exists(r->output_file));
     REQUIRE(r->engine->exit_code() == 0);
 
-    // The lift must be surfaced as a warning (SliceEngine.cpp:1782).
+    // The lift must be surfaced as a warning (bake_instance_z_into_mesh,
+    // SliceEngineGeometry.cpp).
     REQUIRE(has_global_issue(r->engine->stats(), "OBJECT_BELOW_BED_ADJUSTED", IssueLevel::warning));
     // It was lifted, not left intentionally sunk.
     REQUIRE_FALSE(has_global_issue(r->engine->stats(), "OBJECT_INTENTIONALLY_BELOW_BED", IssueLevel::warning));
@@ -217,18 +218,20 @@ TEST_CASE("Fully-below-bed model is auto-raised with an adjusted warning", "[int
 // ============================================================================
 
 // ============================================================================
-// Case 7 — All-or-nothing packaging suppression (run() lines 252-254). When a
-// plate fails (m_any_error=true), package_output() is NOT called even though a
-// placeholder plate exists in stats. This is distinct from Case 2, which
-// asserts the failure CLASSIFICATION (BUILD_VOLUME_OUTSIDE_XY); Case 7 asserts
-// the packaging GATE: the !m_any_error clause at SliceEngine.cpp:253 blocks
-// output despite stats.plates being non-empty (the build-volume issue carries a
-// real plate_id, so patch_orphan_plate_issues creates a placeholder failed
-// plate — contrast Case 6 where plates is empty).
+// Case 7 — All-or-nothing packaging suppression (finalize_output,
+// SliceEngineOutput.cpp). When a plate fails (m_any_error=true),
+// package_output() is NOT called even though a placeholder plate exists in
+// stats. This is distinct from Case 2, which asserts the failure
+// CLASSIFICATION (BUILD_VOLUME_OUTSIDE_XY); Case 7 asserts the packaging
+// GATE: the !m_any_error clause in finalize_output (SliceEngineOutput.cpp)
+// blocks output despite stats.plates being non-empty (the build-volume issue
+// carries a real plate_id, so patch_orphan_plate_issues creates a placeholder
+// failed plate — contrast Case 6 where plates is empty).
 //
-// Known secondary gap (no fixture today): the empty-gcode-layers path at
-// SliceEngine.cpp:1914-1920 leaves m_plate_results genuinely non-empty on
-// failure, which would exercise has_output=true && m_any_error=true directly.
+// Known secondary gap (no fixture today): the empty-gcode-layers path
+// (SliceEnginePlate.cpp, all_gcode_layers_valid / remove_unusable_gcode)
+// leaves m_plate_results genuinely non-empty on failure, which would exercise
+// has_output=true && m_any_error=true directly.
 // No existing fixture triggers it; this case covers the gate indirectly via
 // the placeholder-plate + no-output-file combination.
 // ============================================================================

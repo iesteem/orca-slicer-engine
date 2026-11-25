@@ -571,10 +571,6 @@ void SliceEngine::resolve_output_path()
                                               "Output path already exists; artifact written to \"" + m_output_path + "\""));
 }
 
-// ============================================================================
-// Stage 4: Process a single plate
-// ============================================================================
-
 void SliceEngine::rebuild_plate_membership()
 {
     // P-22 guard: the synthesized single plate IS the membership ("plate 1 =

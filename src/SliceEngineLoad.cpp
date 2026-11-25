@@ -68,6 +68,10 @@ bool SliceEngine::read_3mf_model()
         // FIXME(libslic3r-upstream): substring match on exception message is
         // brittle — a libslic3r error-text change will silently regress the
         // gcode.3mf detection. Consider an explicit signal from read_from_file.
+        // Not worked around further engine-side: the reliable signal must
+        // come from the reader itself. Revisit: next fork rebase — check
+        // whether read_from_file gained an explicit empty-archive signal or
+        // stable error code, and replace the substring match with it.
         const std::string what = e.what();
         BOOST_LOG_TRIVIAL(error) << "Failed to load 3MF file: " << what;
         if (what.find("empty") != std::string::npos)
@@ -358,7 +362,7 @@ void SliceEngine::collect_config_warnings()
 }
 
 // ============================================================================
-// Stage 1.3: Load presets (system from vendor JSON, project-embedded from .3mf)
+// Stage 2: Validate input (plate availability)
 // ============================================================================
 
 bool SliceEngine::validate_input()
@@ -380,8 +384,4 @@ bool SliceEngine::validate_input()
 
     return true;
 }
-
-// ============================================================================
-// Stage 3: Global preprocessing (ensure on bed)
-// ============================================================================
 

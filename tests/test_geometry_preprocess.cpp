@@ -187,8 +187,8 @@ TEST_CASE("ensure_on_bed: tall model bakes Z but stays tall", "[integration][geo
 // ============================================================================
 // Case C — assign_arrange_order: every instance gets a globally monotonic,
 // 1-based, step-1 ordering across the whole model.
-// (SliceEngine.cpp:1591-1597 stamps order = 1,2,3,... in object-then-instance
-// iteration order.) Uses a TWO-object fixture so the sequence is genuinely
+// (assign_arrange_order, SliceEngineGeometry.cpp, stamps order = 1,2,3,... in
+// object-then-instance iteration order.) Uses a TWO-object fixture so the sequence is genuinely
 // [1, 2] — a single-object fixture would only assert the trivial == 1 and
 // could not detect an off-by-one or non-incrementing bug.
 // ============================================================================
@@ -220,7 +220,7 @@ TEST_CASE("assign_arrange_order stamps monotonic 1-based ordering", "[integratio
 // ============================================================================
 // Case D — setup_extruder_params: regression guard, not a correctness proof.
 //
-// setup_extruder_params (SliceEngine.cpp:1599-1608) reads filament_diameter's
+// setup_extruder_params (SliceEngineGeometry.cpp) reads filament_diameter's
 // slot count as num_extruders and writes Model::extruderParamsMap. That static
 // map has no public getter, so its CONTENT cannot be asserted from outside
 // (NOT VERIFIED). The real value of this case is a no-crash guard: extruder-

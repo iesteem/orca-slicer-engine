@@ -42,10 +42,13 @@ void check_degenerate_faces(const Slic3r::ModelVolume& volume, const std::string
                             std::vector<Issue>& out)
 {
     const size_t total_faces = volume.mesh().its.indices.size();
-    // FIXME: Copying the entire mesh to count degenerate faces is expensive
-    // for large models. Replace with its_count_degenerate_faces() once
-    // available in libslic3r, or iterate indices directly counting zero-area
-    // triangles (vertices with equal indices).
+    // FIXME(libslic3r-upstream): counting degenerate faces requires copying
+    // the whole mesh (its_remove_degenerate_faces mutates in place), which is
+    // expensive for large models. No engine-side alternative: this fork's
+    // libslic3r exposes neither its_count_degenerate_faces() nor a read-only
+    // count. Replace with it (or an in-place index scan counting zero-area
+    // triangles, vertices with equal indices) once available. Revisit: next
+    // fork rebase.
     indexed_triangle_set its_copy = volume.mesh().its;
     size_t removed = Slic3r::its_remove_degenerate_faces(its_copy);
     if (removed > 0)

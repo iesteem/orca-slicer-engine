@@ -1258,7 +1258,3 @@ std::set<std::string> SliceEngine::parse_process_user_overrides()
     return user_overrides;
 }
 
-// ============================================================================
-// Stage 2: Validate input (plate availability)
-// ============================================================================
-

@@ -53,7 +53,7 @@ static const char* kResources = ORCA_TEST_RESOURCES;
 
 namespace {
 // Independently load the official Snapmaker bundle as ground truth. Mirrors
-// SliceEngine::load_system_presets (SliceEngine.cpp:541-555) for a single vendor.
+// SliceEngine::load_system_presets (SliceEnginePresets.cpp) for a single vendor.
 std::unique_ptr<PresetBundle> load_official_bundle()
 {
     Slic3r::set_resources_dir(kResources);
@@ -498,8 +498,9 @@ TEST_CASE("Odd-length flush_volumes_vector repaired to whole pairs", "[integrati
 TEST_CASE("Official preset key sets are mutually exclusive across categories", "[integration][preset][diag]")
 {
     // The three substitution stages run in order printer -> filament -> process
-    // (SliceEngine.cpp:639/605/613). Each overwrites m_config from its official
-    // preset's config wholesale (printer/process) or per-extruder (filament).
+    // (apply_preset_substitution, SliceEnginePresets.cpp). Each overwrites
+    // m_config from its official preset's config wholesale (printer/process)
+    // or per-extruder (filament).
     // If one stage's official preset carried keys belonging to another stage's
     // category, a later stage could clobber an earlier stage's result. This
     // diagnostic checks the key sets of the three official presets do NOT

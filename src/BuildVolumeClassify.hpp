@@ -57,9 +57,12 @@ inline std::vector<Issue> classify_build_volume_issues(
     // bake_instance_z_into_mesh. Silence -Wunused-parameter under -Wextra.
     (void)bbox_min_z;
 
-    // TODO: snprintf("%.1f", -0.0) yields "-0.0"; the original code's comment
-    // claims to "guard against -0.0" but does not. Behaviour is preserved
-    // verbatim here (tests lock in "-0.0"); fixing the -0.0 is a separate task.
+    // TODO(-0.0-format): snprintf("%.1f", -0.0) yields "-0.0"; the original
+    // code's comment claims to "guard against -0.0" but does not. Kept verbatim
+    // because the detail string feeds desktop-parity message text and
+    // test_build_volume_classify locks "-0.0" in. Revisit: any formatting pass
+    // that touches fmt_mm — fix the sign handling and update the locked test
+    // expectation in the same commit.
     const auto fmt_mm = [](double v) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%.1f", v);

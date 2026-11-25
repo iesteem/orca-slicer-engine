@@ -3,8 +3,6 @@
  *
  * This header contains NO C++ types, NO STL, NO templates.
  * It is the ABI-stable contract between the slic3r engine and its consumers.
- *
- * SPIKE 001: Minimum Viable C API — "Slice This File"
  */
 
 #pragma once
