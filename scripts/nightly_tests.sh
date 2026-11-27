@@ -101,6 +101,20 @@ rc=0
     rc=$?
     set -e
     echo "[nightly] wrapped ctest rc=$rc"
+
+    # ---- tools 侧回归：3mf_score.py 层数估算没有 Catch2 runner（纯
+    # stdlib python 工具，tests/ 只覆盖 C++），不挂进夜间它就是零执行
+    # 频率的死测试；失败折叠进 rc=1，ctest rc 保持主判语义。真实模型
+    # 断言组在模型文件缺失时自动 SKIP（~/Downloads 非仓库资产）。----
+    echo "[nightly] === tools: test_3mf_score.py ==="
+    set +e
+    python3 "$PROJECT_DIR/tools/test_3mf_score.py"
+    tools_rc=$?
+    set -e
+    if [ "$tools_rc" -ne 0 ]; then
+        rc=1
+        echo "[nightly] tools/test_3mf_score.py rc=$tools_rc — folded into nightly rc"
+    fi
 } > "$dest/nightly.log" 2>&1
 
 # ---- archive the reports + verdict ----

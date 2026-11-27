@@ -245,8 +245,16 @@ def score_model(total_triangles: int, config: dict = None,
     Args:
         total_triangles: Total triangle count across all printable objects.
         config: Config dict, default empty (no extra multipliers).
-        estimated_layers: Estimated layer count (Z-height / 0.2 mm).
-                          Used for G-code export memory risk. 0 = unknown.
+        estimated_layers: Estimated layer count (Z-height / effective layer
+                          height). Callers that consume memory_risk or the
+                          layer factor MUST derive it from the 3MF's real
+                          layer_height (project_settings.config) plus
+                          layer_config_ranges.xml when present — a fixed
+                          0.2 mm assumption underestimates layer count ~2.5x
+                          for 0.08 mm lithophane-class models and mis-buckets
+                          memory_risk (see tools/3mf_score.py for the
+                          reference implementation). Time-only callers (e.g.
+                          tools/3mf_to_stl.py) may pass 0 = unknown.
         object_count: Accepted for API compatibility, no longer affects index.
 
     Returns:

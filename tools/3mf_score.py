@@ -10,8 +10,11 @@
     python 3mf_score.py model.3mf --threshold 13     # 仅返回 exit code
 """
 
+from __future__ import annotations
+
 import argparse
 import json
+import math
 import os
 import sys
 import zipfile
@@ -35,6 +38,32 @@ def _tag_local(elem):
 
 # ── 配置解析 ──────────────────────────────────────────────────
 
+# 层高合法窗口（mm）。低于下界按脏数据处理（h/lh 会把层数除成天文数字，
+# 内存风险直接误判 critical）；高于上界无现实喷嘴可达，同样视为配置损坏。
+# 两类都回退默认层高 0.2，与"键缺失"同路径。
+_LAYER_HEIGHT_WINDOW_MM = (0.01, 2.0)
+DEFAULT_LAYER_HEIGHT_MM = 0.2
+
+
+def _parse_layer_height(raw) -> float | None:
+    """解析 project_settings.config 的 layer_height；垃圾值/越界返回 None。
+
+    该键是字符串标量（"0.08"），但 3MF 由客户端生成，字段可能是列表、
+    空值或非数字字符串——float() 失败与窗口外一律按"缺失"处理，
+    不让病态输入改变估算路径。
+    """
+    # JSON 布尔会被 float(True) 静默转成 1.0mm——先于数值转换拒绝
+    if isinstance(raw, bool):
+        return None
+    try:
+        lh = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not (_LAYER_HEIGHT_WINDOW_MM[0] <= lh <= _LAYER_HEIGHT_WINDOW_MM[1]):
+        return None
+    return lh
+
+
 def _parse_config(zf: zipfile.ZipFile) -> dict:
     """从 Metadata/project_settings.config 提取切片配置。"""
     try:
@@ -42,13 +71,22 @@ def _parse_config(zf: zipfile.ZipFile) -> dict:
         config = json.loads(raw)
     except (KeyError, json.JSONDecodeError):
         return {}
+    # 3MF 是不可信输入：JSON 顶层不是对象（数组/字符串）时 .get 会 AttributeError
+    # 直接崩溃整个工具，先做形状校验再取键。
+    if not isinstance(config, dict):
+        return {}
 
     result = {}
 
+    def _as_str(value, default):
+        # 不可信 JSON 的值可能是列表/数字；三个消费 .lower()/.rstrip() 的
+        # 姊妹键与 layer_height 同边界，类型不符按缺失走文档化默认值
+        return value if isinstance(value, str) else default
+
     # 支撑
-    support_enabled = config.get("enable_support", "0")
+    support_enabled = str(config.get("enable_support", "0"))
     if support_enabled == "1":
-        st = config.get("support_type", "normal(auto)")
+        st = _as_str(config.get("support_type"), "normal(auto)")
         if "tree" in st.lower():
             result["support_type"] = "tree"
         elif "normal" in st.lower():
@@ -59,18 +97,119 @@ def _parse_config(zf: zipfile.ZipFile) -> dict:
         result["support_type"] = "none"
 
     # 熨烫
-    ironing = config.get("ironing_type", "no ironing")
+    ironing = _as_str(config.get("ironing_type"), "no ironing")
     result["ironing_enabled"] = "no ironing" not in ironing.lower()
 
     # 填充密度
-    infill_str = config.get("sparse_infill_density", "15%").rstrip("%")
+    infill_str = _as_str(config.get("sparse_infill_density"), "15%").rstrip("%")
     try:
         result["infill_density_pct"] = float(infill_str)
     except ValueError:
         result["infill_density_pct"] = 15.0
 
     result["mmu_painted"] = False
+    result["layer_height_mm"] = _parse_layer_height(config.get("layer_height"))
     return result
+
+
+# ── 层数估算（层高 + 变层高 ranges）─────────────────────────────
+
+# ranges 成员解压上限（字节）。正常 ranges XML 远小于 1MB；该检查读的是
+# zip 中央目录里"声明"的解压大小——撒谎的 zip 头不在此防护内（与本文件
+# 其他 zf.read 的基线姿态一致），仅拦住不撒谎的巨型成员。
+_RANGES_MEMBER_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _parse_layer_ranges(zf: zipfile.ZipFile) -> tuple:
+    """解析 Metadata/layer_config_ranges.xml → (ranges, member_present)。
+
+    ranges 元素形如 <range min_z max_z><option opt_key="layer_height">0.1</option>，
+    option 值是元素文本而非 value 属性——与 model_settings.config 的属性
+    风格不同。返回 ([(min_z, max_z, layer_height_mm), ...], 成员是否存在)。
+
+    刻意不做对象映射：ranges 的 object id 是 1-based 导入序号，与 3D model
+    XML 的 mesh object id 不是同一编号空间，映射需复刻导入器顺序；盘级
+    估算交给 _estimate_layers 的区间语义。
+
+    不可信输入校验（与全局层高同边界，对称）：层高过 _LAYER_HEIGHT_WINDOW_MM
+    窗口（lh=Infinity 单键把内存门控翻向 low、lh=1e-9 制造百亿层假 critical，
+    均为对抗审查 2026-11-27 实测复现的逃逸）；min_z/max_z 非 finite 直接弃
+    该 range（inf 坐标会让 span/lh 溢出并 OverflowError 崩 CLI）；成员声明
+    大小超上限按不存在处理。被弃 range 的 z 段自然落入全局层高兜底。
+    """
+    try:
+        info = zf.getinfo("Metadata/layer_config_ranges.xml")
+    except KeyError:
+        return [], False
+    if info.file_size > _RANGES_MEMBER_MAX_BYTES:
+        print(f"警告: layer_config_ranges.xml 声明解压大小 {info.file_size} 字节"
+              f"超过 {_RANGES_MEMBER_MAX_BYTES}，按无 ranges 处理", file=sys.stderr)
+        return [], True
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(zf.read("Metadata/layer_config_ranges.xml"))
+    except ET.ParseError:
+        return [], True
+    ranges = []
+    for obj in root.findall("object"):
+        for rng in obj.findall("range"):
+            try:
+                min_z = float(rng.get("min_z"))
+                max_z = float(rng.get("max_z"))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(min_z) and math.isfinite(max_z)):
+                continue
+            lh = None
+            for opt in rng.findall("option"):
+                if opt.get("opt_key") == "layer_height":
+                    try:
+                        lh = float(opt.text)
+                    except (TypeError, ValueError):
+                        lh = None
+                    break
+            if lh is None:
+                continue
+            if not (_LAYER_HEIGHT_WINDOW_MM[0] <= lh <= _LAYER_HEIGHT_WINDOW_MM[1]):
+                continue
+            ranges.append((min_z, max_z, lh))
+    return ranges, True
+
+
+def _estimate_layers(height_mm: float, layer_height_mm: float, ranges: list) -> int:
+    """盘级层数估算契约：height<=0/非 finite → 0（内存风险走 unknown）；
+    无可用 ranges → height/全局层高；有 ranges → z 分段积分后与
+    height/全局层高取 max，结果下限 1 层，不出负层数。"""
+    if not math.isfinite(height_mm) or height_mm <= 0:
+        return 0
+    global_layers = height_mm / layer_height_mm
+    if not ranges:
+        return max(1, round(global_layers))
+    # 区间先钳制到 [0, height]：±inf/越界 ranges 的 span 不超过模型高度
+    clipped = []
+    for min_z, max_z, lh in ranges:
+        lo, hi = max(0.0, min_z), min(height_mm, max_z)
+        if hi > lo:
+            clipped.append((lo, hi, lh))
+    if not clipped:
+        return max(1, round(global_layers))
+    # 分段积分：每个 z 基本段的层密度 = 覆盖它的 ranges 中最细层高的倒数。
+    # 引擎按对象各自切层后取 print-z 并集——最细网格支配盘级层数，因此
+    # 多对象并排携带相同 ranges 时同一段只计一次（旧实现对 8 个并排对象
+    # 会算出 16000 层 vs 引擎真值 2000，对抗审查 2026-11-27 实测）。
+    # 未覆盖段（头/尾/区间间隙）按全局层高。
+    points = sorted({p for lo, hi, _ in clipped for p in (lo, hi)})
+    layers = points[0] / layer_height_mm
+    for a, b in zip(points, points[1:]):
+        if b <= a:
+            continue
+        covering = [lh for lo, hi, lh in clipped if lo <= a and hi >= b]
+        layers += (b - a) / (min(covering) if covering else layer_height_mm)
+    layers += (height_mm - points[-1]) / layer_height_mm
+    # 取 max：对象 A 带粗 ranges、对象 B 用细全局层高时，盘级层数由最细
+    # 网格（B）决定——不取 max 会把估计压到 A 的粗网格（5x 低估，恰好
+    # 是内存门控的危险方向）；代价是"全对象皆粗 ranges"时保守高估。
+    return max(1, round(max(layers, global_layers)))
 
 
 # ── 3MF 模型解析 (最小化，仅统计三角面片) ─────────────────────
@@ -325,8 +464,12 @@ def _collect_leaf_vertices(oid, all_objects, sub_path=None):
         return obj.get("vertices", 0)
 
 
-def _collect_mesh_info(zf: zipfile.ZipFile) -> dict:
-    """从 3MF 中收集所有可打印 mesh 的几何特征。"""
+def _collect_mesh_info(zf: zipfile.ZipFile, layer_height_mm: float = DEFAULT_LAYER_HEIGHT_MM) -> dict:
+    """从 3MF 中收集所有可打印 mesh 的几何特征。
+
+    layer_height_mm 由调用方从 project_settings.config 解析后传入
+    （见 _parse_layer_height）；默认 0.2 仅在配置缺失/损坏时兜底。
+    """
     all_objects = _parse_all_objects(zf)
     build_items = _parse_build_items(zf)
     model_names = _parse_model_names(zf)
@@ -379,13 +522,20 @@ def _collect_mesh_info(zf: zipfile.ZipFile) -> dict:
     # Compute derived features
     bbox_dims = None
     estimated_layers = 0
+    ranges, ranges_member_present = _parse_layer_ranges(zf)
+    if ranges_member_present and not ranges:
+        # 成员在场但零可用 range（损坏/越界/超大/全部被窗口拒绝）：
+        # 静默降级会无声复活"低估层数"的旧 bug，必须留下可观测信号
+        print("警告: layer_config_ranges.xml 存在但无可用区间，层数估算回退全局层高",
+              file=sys.stderr)
     if merged_bbox is not None:
         w = merged_bbox["max_x"] - merged_bbox["min_x"]
         d = merged_bbox["max_y"] - merged_bbox["min_y"]
         h = merged_bbox["max_z"] - merged_bbox["min_z"]
         bbox_dims = {"w": round(w, 1), "d": round(d, 1), "h": round(h, 1)}
-        # Estimate layer count using 0.2mm default layer height
-        estimated_layers = max(1, round(h / 0.2))
+        # 变层高 ranges 优先于全局层高：0.08mm 类浮雕模型若带 ranges，
+        # h/全局层高会把层数低估 2 倍以上（efff 实测 12 vs 28）
+        estimated_layers = _estimate_layers(h, layer_height_mm, ranges)
 
     return {
         "objects": objects,
@@ -395,6 +545,14 @@ def _collect_mesh_info(zf: zipfile.ZipFile) -> dict:
         "shell_count": mesh_count,
         "bounding_box_mm": bbox_dims,
         "estimated_layers": estimated_layers,
+        # 每层密度：超时相关性最强的单特征（2026-11-27 超时批复测
+        # Spearman +0.76，总分仅 +0.22）；浮雕族 3-6 万/层 vs 常规模型
+        # 数十到数千/层，供调用方做队列路由
+        "tris_per_layer": total_triangles // max(estimated_layers, 1),
+        "layer_height_mm": layer_height_mm,
+        # ranges 实际参与估算的信号：此时 layer_height_mm 是"全局声明值"
+        # 而非生效值，消费方据此区分两种估算路径
+        "layer_ranges_applied": bool(ranges),
     }
 
 
@@ -429,6 +587,12 @@ def _format_text_report(path: str, result: dict, mesh_info: dict) -> str:
         bb = mesh_info.get("bounding_box_mm", {})
         h_str = f"{bb['h']:.0f}mm" if bb and bb.get("h") else "?"
         lines.append(f"预估层数:   {est_layers} 层 (Z≈{h_str}) ×{ly.get('factor', 1.0):.2f}")
+        lh = mesh_info.get("layer_height_mm")
+        src = mesh_info.get("layer_height_source", "")
+        ranged = "，含变层高 ranges" if mesh_info.get("layer_ranges_applied") else ""
+        lines.append(f"估算层高:   {lh}mm ({src}{ranged})")
+        tpl = mesh_info.get("tris_per_layer", 0)
+        lines.append(f"面片/层密度: {tpl:,} 面片/层")
 
     if c["multiplier"] > 1.0:
         factors_str = ", ".join(f["label"] for f in c["factors"])
@@ -469,12 +633,17 @@ def _format_text_report(path: str, result: dict, mesh_info: dict) -> str:
 
 def _format_json_report(path: str, result: dict, mesh_info: dict) -> str:
     geom = result["breakdown"]["geometry"]
-    # Include new feature fields in the geometry breakdown
     geom["total_vertices"] = mesh_info.get("total_vertices", 0)
     geom["object_count"] = mesh_info.get("object_count", 0)
     geom["shell_count"] = mesh_info.get("shell_count", 0)
     geom["bounding_box_mm"] = mesh_info.get("bounding_box_mm")
     geom["estimated_layers"] = mesh_info.get("estimated_layers", 0)
+    # additive JSON fields：下游消费方（batch_benchmark.py）以 .get+默认值
+    # 解析本 JSON——新增键安全，改名/删除键会破坏其解析
+    geom["tris_per_layer"] = mesh_info.get("tris_per_layer", 0)
+    geom["layer_height_mm"] = mesh_info.get("layer_height_mm")
+    geom["layer_height_source"] = mesh_info.get("layer_height_source")
+    geom["layer_ranges_applied"] = mesh_info.get("layer_ranges_applied", False)
 
     report = {
         "file": os.path.basename(path),
@@ -517,7 +686,15 @@ def main():
 
     with zipfile.ZipFile(args.input, "r") as zf:
         config = _parse_config(zf)
-        mesh_info = _collect_mesh_info(zf)
+        # 层高从配置进、评分配置出：layer_height_mm 不是 score_config 的
+        # 乘数因子，pop 出来避免混入配置字典
+        lh_cfg = config.pop("layer_height_mm", None)
+        layer_height = lh_cfg if lh_cfg is not None else DEFAULT_LAYER_HEIGHT_MM
+        mesh_info = _collect_mesh_info(zf, layer_height_mm=layer_height)
+        mesh_info["layer_height_source"] = (
+            "project_settings.config" if lh_cfg is not None
+            else f"default({DEFAULT_LAYER_HEIGHT_MM}mm)"
+        )
 
     if mesh_info["total_triangles"] == 0:
         print("错误: 3MF 中没有找到可打印的 mesh 数据", file=sys.stderr)
