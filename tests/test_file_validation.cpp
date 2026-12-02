@@ -18,6 +18,7 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -66,6 +67,27 @@ void assert_rejected(const SliceEngine& e)
     REQUIRE(e.exit_code() == EXIT_LOAD_ERROR);
     REQUIRE(e.any_error());
     REQUIRE_FALSE(e.stats().success);
+}
+
+// Whole-archive copy plus one Auxiliaries/ member whose 0x7075 Unicode extra
+// path escapes the extraction root. The ordinary member name stays benign, so
+// only the extra-field check in validate_archive_safety() can reject it (B5).
+void make_zip_slip_3mf(const std::string& src, const std::string& dst)
+{
+    boost::filesystem::remove(dst);
+    const std::string cmd =
+        "python3 -c \"import zipfile,zlib,struct;"
+        "src='" + src + "';dst='" + dst + "';"
+        "member=b'Auxiliaries/evil.png';"
+        "escape=b'Auxiliaries/../../../../tmp/orca_b5_escape.png';"
+        "crc=zlib.crc32(member)&0xffffffff;"
+        "extra=struct.pack('<HH',0x7075,5+len(escape))+b'\\x01'+struct.pack('<I',crc)+escape;"
+        "zi=zipfile.ZipInfo('Auxiliaries/evil.png');"
+        "zi.compress_type=zipfile.ZIP_DEFLATED;zi.extra=extra;"
+        "zin=zipfile.ZipFile(src);o=zipfile.ZipFile(dst,'w',zipfile.ZIP_DEFLATED);"
+        "[o.writestr(i,zin.read(i.filename)) for i in zin.infolist()];"
+        "o.writestr(zi,b'not-a-real-png');o.close()\"";
+    REQUIRE(std::system(cmd.c_str()) == 0);
 }
 } // namespace
 
@@ -121,4 +143,20 @@ TEST_CASE("gcode.3mf as input rejected as LOAD_3MF_ERROR", "[integration][fileva
     auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/file_validation/gcode_output_as_input.3mf");
     assert_rejected(*e);
     REQUIRE(has_issue(e->stats(), "LOAD_3MF_ERROR"));
+}
+
+// --- Archive preflight: B5 zip-slip via Unicode extra path. ----------------
+
+TEST_CASE("Zip-slip via Unicode extra path rejected before extraction", "[integration][fileval]")
+{
+    const std::string injected = "/tmp/orca_test_fileval_zipslip.3mf";
+    const std::string escaped  = "/tmp/orca_b5_escape.png";
+    boost::filesystem::remove(escaped);
+    make_zip_slip_3mf(std::string(ORCA_TEST_FIXTURE_DIR) + "/gcode_security/rce_postprocess.3mf",
+                      injected);
+
+    auto e = run_on(injected);
+    assert_rejected(*e);
+    REQUIRE(has_issue(e->stats(), "LOAD_3MF_ERROR"));
+    REQUIRE_FALSE(boost::filesystem::exists(escaped));
 }

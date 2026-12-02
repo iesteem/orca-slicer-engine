@@ -262,6 +262,7 @@ bool SliceEngine::load_3mf()
     BOOST_LOG_TRIVIAL(info) << "Loading 3MF file...";
 
     if (!validate_input_file()) return false;
+    if (!validate_archive_safety()) return false;
     if (!read_3mf_model()) return false;
 
     BOOST_LOG_TRIVIAL(info) << "Loaded " << m_model.objects.size() << " object(s)";

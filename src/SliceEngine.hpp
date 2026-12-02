@@ -230,6 +230,14 @@ private:
     // Returns false if rejected; record_stage_error() has already been called.
     bool validate_input_file();
 
+    // Preflight the zip container before libslic3r reads it: reject unsafe
+    // member paths (ordinary names and the 0x7075 Unicode extra path actually
+    // used by Auxiliaries/ extraction — B5 zip-slip) and archives that
+    // decompress beyond the member/total budget (S4). Returns false after
+    // record_stage_error() on rejection. Open failures are left to
+    // read_3mf_model() so the canonical LOAD_3MF_ERROR message is preserved.
+    bool validate_archive_safety();
+
     // Invoke Model::read_from_file with the full load strategy and classify
     // failures. On success m_model is populated. On failure (exception or zero
     // objects) partial outputs are released and an issue is recorded.

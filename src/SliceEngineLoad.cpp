@@ -5,6 +5,8 @@
 // config/printer-model validation.
 
 #include "SliceEngine.hpp"
+#include "ArchiveSafety.hpp"
+#include "miniz.h"
 #include <boost/log/trivial.hpp>
 #include <sstream>
 // Direct uses below (IWYU): boost::filesystem / to_lower / system / uintmax_t
@@ -38,6 +40,64 @@ bool SliceEngine::validate_input_file()
                            "File size exceeds the limit (" + std::to_string(m_cfg.max_size_mb) +
                                " MB). Please simplify the model or reduce face count and try again.");
         return false;
+    }
+    return true;
+}
+
+bool SliceEngine::validate_archive_safety()
+{
+    mz_zip_archive zip{};
+    if (!mz_zip_reader_init_file(&zip, m_cfg.input_file.c_str(), 0))
+        return true; // let read_3mf_model() report the canonical load error
+
+    // C-style miniz handle: no destructor, so end the reader on every exit.
+    struct ZipReaderEnd
+    {
+        mz_zip_archive* zip;
+        ~ZipReaderEnd() { mz_zip_reader_end(zip); }
+    } end_guard{&zip};
+
+    const mz_uint file_count = mz_zip_reader_get_num_files(&zip);
+    unsigned long long total_uncompressed = 0;
+
+    auto reject = [this](const char* reason, mz_uint index)
+    {
+        BOOST_LOG_TRIVIAL(warning) << "Archive preflight rejected member " << index << ": " << reason;
+        record_stage_error(EXIT_LOAD_ERROR, "LOAD_3MF_ERROR",
+                           "The 3MF archive contains an unsafe file path or exceeds the "
+                           "decompression limit and was rejected.");
+        return false;
+    };
+
+    for (mz_uint i = 0; i < file_count; ++i)
+    {
+        mz_zip_archive_file_stat stat{};
+        if (!mz_zip_reader_file_stat(&zip, i, &stat))
+            return true; // malformed directory: libslic3r owns that diagnostic
+
+        if (orca::exceeds_archive_budget(stat.m_uncomp_size, total_uncompressed))
+            return reject("uncompressed size exceeds budget", i);
+        total_uncompressed += stat.m_uncomp_size;
+
+        char name[4096];
+        const mz_uint name_len = mz_zip_reader_get_filename(&zip, i, name, sizeof(name));
+        if (name_len == 0 || static_cast<size_t>(name_len) >= sizeof(name) ||
+            !orca::is_safe_archive_path(std::string_view(name, name_len - 1)))
+            return reject("unsafe member name", i);
+
+        // The fork's Auxiliaries/ extractor prefers the 0x7075 Unicode extra
+        // path over the ordinary name when the UTF-8 flag is clear. Validating
+        // only the ordinary name is the B5 bypass. The API returns the decoded
+        // length without a terminator.
+        char extra_name[4096];
+        const mz_uint extra_len =
+            mz_zip_reader_get_filename_from_extra(&zip, i, extra_name, sizeof(extra_name));
+        if (extra_len > 0)
+        {
+            if (static_cast<size_t>(extra_len) >= sizeof(extra_name) ||
+                !orca::is_safe_archive_path(std::string_view(extra_name, extra_len)))
+                return reject("unsafe Unicode extra path", i);
+        }
     }
     return true;
 }

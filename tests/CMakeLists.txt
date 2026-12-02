@@ -40,6 +40,7 @@ add_executable(engine-tests
     test_flush_volumes.cpp
     test_outside_attribution.cpp
     test_wipe_tower_shrink_unit.cpp
+    test_archive_safety.cpp
 )
 
 # Utils.cpp also contains resize_thumbnail()/format_exception_context() which
