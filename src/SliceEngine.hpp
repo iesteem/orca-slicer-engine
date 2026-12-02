@@ -648,6 +648,13 @@ private:
     // Called once after read_3mf_model().
     void sanitize_layer_config_ranges();
 
+    // Replace C0 control characters (CR/LF included) and DEL in object names.
+    // GCode.cpp concatenates the raw name into "; printing object <name>" and
+    // gcode_label_objects is on in the official U1 process preset, so a
+    // crafted 3MF name containing a newline injects arbitrary G-code into the
+    // delivered output (2026-12-01 PoC). Called once after read_3mf_model().
+    void sanitize_model_object_names();
+
     // Execute the slicing process: call print.process() to generate toolpaths.
     // Reports progress via the status callback and checks for cancellation.
     bool run_slicing(int plate_id, Slic3r::Print& print);

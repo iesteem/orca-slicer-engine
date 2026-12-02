@@ -215,6 +215,7 @@ bool SliceEngine::read_3mf_model()
 
     m_stats.mixed_filament_used = detect_mixed_filament_usage();
     sanitize_layer_config_ranges();
+    sanitize_model_object_names();
     return true;
 }
 
@@ -359,6 +360,39 @@ bool SliceEngine::detect_mixed_filament_usage() const
         }
     }
     return false;
+}
+
+void SliceEngine::sanitize_model_object_names()
+{
+    // GCode.cpp emits the raw name in "; printing object <name>" /
+    // "; stop printing object <name>" (gcode_label_objects=1 in the official
+    // U1 process preset). A newline in a crafted 3MF name therefore starts a
+    // new G-code line; the rest of the name is interpreted as a printer
+    // command (2026-12-01 PoC: "Evil&#10;M104 S300&#10;;"). Replace C0
+    // controls (CR/LF included) and DEL with '_' before slicing. Names are
+    // user-facing, so sanitize instead of rejecting the file.
+    size_t changed = 0;
+    for (ModelObject* obj : m_model.objects)
+    {
+        if (!obj)
+            continue;
+        bool obj_changed = false;
+        for (char& c : obj->name)
+        {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 0x20 || uc == 0x7f)
+            {
+                c = '_';
+                obj_changed = true;
+            }
+        }
+        if (obj_changed)
+            ++changed;
+    }
+    if (changed > 0)
+        BOOST_LOG_TRIVIAL(warning)
+            << "Sanitized control characters in " << changed
+            << " object name(s): G-code labels must stay on one line";
 }
 
 // ============================================================================
