@@ -451,6 +451,127 @@ void SliceEngine::normalize_loaded_config()
     normalize_flush_volumes_matrix(m_config);
 }
 
+namespace
+{
+
+// Clears user-authored content from one config. Shared by the slice-time strip
+// (m_config) and the delivered-package sanitizer (project-embedded presets):
+// the two surfaces carry the same categories, but the package surface was not
+// covered before 2026-12-02. A project-embedded process preset carrying
+// post_process was written verbatim into the output gcode.3mf (S1); the engine
+// does not execute it, but the receiving desktop may on re-slice.
+//
+// Categories:
+//   (1) scalar G-code + print-host credentials
+//   (2) per-extruder filament G-code
+//   (3) user-authored notes
+//   (4) post_process shell commands
+//   (5) external file references
+//
+// Returns true when any key was cleared. `user_only_content` reports
+// categories (3)/(5) — they have no official-preset counterpart, so the
+// slice-time caller emits USER_CONTENT_CLEARED for them.
+bool clear_user_content_keys(DynamicPrintConfig& cfg, bool& user_only_content)
+{
+    auto clear_scalar = [&cfg](const char* key) -> bool
+    {
+        auto* opt = cfg.option<ConfigOptionString>(key, false);
+        if (!opt || opt->value.empty())
+            return false;
+        opt->value.clear();
+        return true;
+    };
+    // Preserves vector length: per-extruder keys must keep one entry per
+    // extruder, or downstream per-slot indexing breaks.
+    auto clear_vector = [&cfg](const char* key) -> bool
+    {
+        auto* opt = cfg.option<ConfigOptionStrings>(key, false);
+        if (!opt)
+            return false;
+        bool any = false;
+        for (std::string& v : opt->values)
+        {
+            if (!v.empty())
+            {
+                v.clear();
+                any = true;
+            }
+        }
+        return any;
+    };
+
+    bool cleared = false;
+
+    // (1) Scalar G-code. Canonical PrintConfig names only — Marlin-era bare
+    // variants are not registered keys. Print-host credentials are included:
+    // they must not survive into the delivered package even when an official
+    // preset does not declare the key.
+    constexpr const char* scalar_keys[] = {
+        "machine_start_gcode",
+        "machine_end_gcode",
+        "before_layer_change_gcode",
+        "layer_change_gcode",
+        "change_filament_gcode",
+        "machine_pause_gcode",
+        "change_extrusion_role_gcode",
+        "template_custom_gcode",
+        "printing_by_object_gcode",
+        "time_lapse_gcode",
+        "print_host",
+        "print_host_webui",
+        "printhost_apikey",
+        "printhost_cafile",
+        "printhost_user",
+        "printhost_password",
+        "printhost_port",
+    };
+    for (const char* key : scalar_keys)
+        cleared |= clear_scalar(key);
+
+    // (2) Per-extruder G-code
+    constexpr const char* vector_keys[] = {
+        "filament_start_gcode",
+        "filament_end_gcode",
+    };
+    for (const char* key : vector_keys)
+        cleared |= clear_vector(key);
+
+    // (3) User-authored text
+    bool notes_cleared = clear_scalar("printer_notes");
+    notes_cleared |= clear_vector("filament_notes");
+    cleared |= notes_cleared;
+
+    // (4) post_process shell commands. Reset to an empty vector — unlike
+    // per-extruder keys, the slot count carries no semantic meaning here.
+    if (auto* pp = cfg.option<ConfigOptionStrings>("post_process", false))
+    {
+        if (!pp->values.empty())
+        {
+            cfg.set_key_value("post_process", new ConfigOptionStrings({}));
+            cleared = true;
+        }
+    }
+
+    // (5) External file references consumed by the desktop CLI only.
+    bool refs_cleared = clear_scalar("load_custom_gcodes");
+    refs_cleared |= clear_scalar("load_assemble_list");
+    for (const char* key : {"load_slicedata", "load_settings"})
+    {
+        auto* opt = cfg.option<ConfigOptionStrings>(key, false);
+        if (opt && !opt->values.empty())
+        {
+            cfg.set_key_value(key, new ConfigOptionStrings({}));
+            refs_cleared = true;
+        }
+    }
+    cleared |= refs_cleared;
+
+    user_only_content |= notes_cleared || refs_cleared;
+    return cleared;
+}
+
+} // namespace
+
 void SliceEngine::strip_user_content()
 {
     // Strip user-supplied content from cloud slices for safety and consistency.
@@ -488,111 +609,52 @@ void SliceEngine::strip_user_content()
     // blanks each entry — collapsing the vector would break per-extruder
     // indexing downstream.
 
-    // Clears a scalar ConfigOptionString key. Returns true if the key existed
-    // and had non-empty content.
-    auto clear_scalar = [this](const char* key) -> bool
-    {
-        auto* opt = m_config.option<ConfigOptionString>(key, false);
-        if (!opt || opt->value.empty())
-            return false;
-        opt->value.clear();
-        return true;
-    };
-    // Clears all slots of a ConfigOptionStrings key (preserving vector length
-    // — per-extruder keys must keep one entry per extruder). Returns true if
-    // any slot was non-empty.
-    auto clear_vector = [this](const char* key) -> bool
-    {
-        auto* opt = m_config.option<ConfigOptionStrings>(key, false);
-        if (!opt)
-            return false;
-        bool any = false;
-        for (std::string& v : opt->values)
-        {
-            if (!v.empty())
-            {
-                v.clear();
-                any = true;
-            }
-        }
-        return any;
-    };
-
-    // G-code, post_process, and notes (categories 1-4) are all silent —
-    // each has an official counterpart in the corresponding preset
-    // (machine/process/filament JSON) and is restored by the three
-    // apply_*_official_preset warnings (PRINTER_SUBSTITUTED /
-    // FILAMENT_SUBSTITUTED / PROCESS_SUBSTITUTED). Notes belong to printer
-    // and filament presets; post_process belongs to the process preset. A
-    // separate tip here would duplicate the SUBSTITUTED message.
-
-    // (1) Scalar G-code. Canonical PrintConfig names only — Marlin-era bare
-    // variants (start_gcode, toolchange_gcode, …) are not registered keys and
-    // would be dead entries.
-    constexpr const char* scalar_gcode_keys[] = {
-        "machine_start_gcode",
-        "machine_end_gcode",
-        "before_layer_change_gcode",
-        "layer_change_gcode",
-        "change_filament_gcode",
-        "machine_pause_gcode",
-        "change_extrusion_role_gcode",
-        "template_custom_gcode",
-        "printing_by_object_gcode",
-        "time_lapse_gcode",
-        "print_host",
-    };
-    for (const char* key : scalar_gcode_keys)
-        clear_scalar(key);
-
-    // (2) Per-extruder G-code
-    constexpr const char* vector_gcode_keys[] = {
-        "filament_start_gcode",
-        "filament_end_gcode",
-    };
-    for (const char* key : vector_gcode_keys)
-        clear_vector(key);
-
-    // (3) User-authored text — restored by apply_printer_official_preset
-    // (printer_notes) and apply_filament_official_preset (filament_notes).
-    clear_scalar("printer_notes");
-    clear_vector("filament_notes");
-
-    // (4) post_process: ConfigOptionStrings (list of shell commands) — belongs
-    // to the process preset, restored by apply_process_official_preset.
-    // Reset to an empty vector — unlike per-extruder keys, the slot count
-    // carries no semantic meaning here.
-    if (auto* pp = m_config.option<ConfigOptionStrings>("post_process", false))
-    {
-        if (!pp->values.empty())
-            m_config.set_key_value("post_process", new ConfigOptionStrings({}));
-    }
-
-    // (5) External file references — the only category with no official
-    // counterpart. These keys never appear in any official Snapmaker preset
-    // JSON; they exist only as CLI flags (--load-settings, --load-custom-gcodes,
-    // …) consumed by Snapmaker_Orca.cpp at the CLI layer. Without an official
-    // replacement, cleared content would silently disappear, so the
-    // USER_CONTENT_CLEARED tip is the user's only signal.
+    // Key clearing is shared with sanitize_project_presets_for_export(), so a
+    // category added there is automatically covered on both surfaces.
     bool user_only_content = false;
-    user_only_content |= clear_scalar("load_custom_gcodes");
-    user_only_content |= clear_scalar("load_assemble_list");
-    for (const char* key : {"load_slicedata", "load_settings"})
-    {
-        auto* opt = m_config.option<ConfigOptionStrings>(key, false);
-        if (opt && !opt->values.empty())
-        {
-            m_config.set_key_value(key, new ConfigOptionStrings({}));
-            user_only_content = true;
-        }
-    }
+    clear_user_content_keys(m_config, user_only_content);
 
+    // Categories (1), (2), (4) are silent: each has an official counterpart in
+    // the corresponding preset (machine/process/filament JSON) and is restored
+    // by the three apply_*_official_preset warnings (PRINTER_SUBSTITUTED /
+    // FILAMENT_SUBSTITUTED / PROCESS_SUBSTITUTED). A tip here would duplicate
+    // the SUBSTITUTED message. Categories (3) and (5) have no official
+    // counterpart, so USER_CONTENT_CLEARED is their only signal.
     if (user_only_content)
     {
         m_stats.issues.push_back(make_tip(
             -1, "USER_CONTENT_CLEARED",
             "External file references in config cleared for cloud safety."));
     }
+}
+
+void SliceEngine::sanitize_project_presets_for_export()
+{
+    // NOTE: this runs after slicing, at packaging time. Preset configs are
+    // sanitized in place because the exporter writes them verbatim
+    // (_add_project_embedded_presets_to_archive -> config.save_to_json).
+    // Without this, a project-embedded process preset carrying post_process
+    // reaches the delivered gcode.3mf and may execute on the receiving
+    // desktop when the project is re-sliced. The engine itself never executes
+    // post_process (run_post_process_scripts is disabled).
+    size_t sanitized = 0;
+    for (Preset* preset : m_project_presets)
+    {
+        if (!preset)
+            continue;
+        bool ignored = false;
+        if (clear_user_content_keys(preset->config, ignored))
+        {
+            ++sanitized;
+            BOOST_LOG_TRIVIAL(warning)
+                << "Sanitized project-embedded preset \"" << preset->name
+                << "\" before packaging: user G-code/notes/shell commands removed for cloud safety";
+        }
+    }
+    if (sanitized > 0)
+        BOOST_LOG_TRIVIAL(warning)
+            << "Sanitized " << sanitized
+            << " project-embedded preset(s) before packaging (S1)";
 }
 
 bool SliceEngine::apply_printer_official_preset()

@@ -97,6 +97,11 @@ void SliceEngine::package_output()
 
     populate_plate_data_for_export(printer_model_id);
 
+    // Preset configs are written verbatim by the exporter; clear user-content
+    // keys first so the delivered package cannot carry shell commands
+    // (S1). Logs a warning per sanitized preset.
+    sanitize_project_presets_for_export();
+
     StoreParams params;
     params.path = m_output_path.c_str();
     params.plate_data_list = m_plate_data;

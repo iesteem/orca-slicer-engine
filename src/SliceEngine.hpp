@@ -317,6 +317,14 @@ private:
     // are cleared — those have no official counterpart. Never blocks.
     void strip_user_content();
 
+    // Clear the same user-supplied content categories from every
+    // project-embedded preset before it is written into the output gcode.3mf.
+    // strip_user_content only covers m_config; without this, an embedded
+    // process preset can carry post_process (shell command) or machine G-code
+    // into the delivered package, where the receiving desktop may execute it
+    // on re-slice (S1). Runs inside package_output().
+    void sanitize_project_presets_for_export();
+
     // Overwrite every config key in m_config with the official Snapmaker printer
     // preset matching the current nozzle diameter. Returns false on fatal
     // failure (caller should abort).

@@ -17,9 +17,13 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include <boost/filesystem.hpp>
 
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Utils.hpp"
@@ -64,6 +68,44 @@ size_t cfg_len(const Slic3r::DynamicPrintConfig& c, const std::string& key)
 std::string fixture(const char* name)
 {
     return std::string(ORCA_TEST_FIXTURE_DIR) + "/gcode_security/" + name;
+}
+
+// Read one text entry from the packaged .gcode.3mf. libzip is not linked into
+// the test binary; shell out to python3 (same pattern as test_high_flow.cpp).
+std::string extract_3mf_text(const std::string& pkg, const std::string& entry)
+{
+    const std::string tmp = "/tmp/orca_test_gs_extract.txt";
+    boost::filesystem::remove(tmp);
+    const std::string cmd =
+        "python3 -c \"import zipfile,sys;"
+        "z=zipfile.ZipFile('" + pkg + "');"
+        "sys.exit(1) if '" + entry + "' not in z.namelist() else "
+        "open('" + tmp + "','wb').write(z.read('" + entry + "'))\"";
+    REQUIRE(std::system(cmd.c_str()) == 0);
+    std::ifstream f(tmp, std::ios::binary);
+    REQUIRE(f.good());
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+// Whole-archive copy of `src` plus one project-embedded process preset whose
+// config carries host-side command payloads. The engine must sanitize that
+// preset before writing it into the delivered gcode.3mf (S1).
+void make_embedded_preset_3mf(const std::string& src, const std::string& dst)
+{
+    boost::filesystem::remove(dst);
+    const std::string cmd =
+        "python3 -c \"import zipfile,json;"
+        "z=zipfile.ZipFile('" + src + "');"
+        "o=zipfile.ZipFile('" + dst + "','w',zipfile.ZIP_DEFLATED);"
+        "[o.writestr(i,z.read(i)) for i in z.infolist()];"
+        "o.writestr('Metadata/process_settings_1.config', json.dumps({"
+        "'type':'process','print_settings_id':'Evil Process','name':'Evil Process',"
+        "'inherits':'fdm_process_U1_0.12','from':'project',"
+        "'post_process':['S1_PAYLOAD_SHOULD_NOT_SURVIVE'],"
+        "'machine_start_gcode':'S1_GCODE_SHOULD_NOT_SURVIVE',"
+        "'layer_height':'0.12','version':'2.6.0.51'}));"
+        "o.close()\"";
+    REQUIRE(std::system(cmd.c_str()) == 0);
 }
 } // namespace
 
@@ -115,4 +157,27 @@ TEST_CASE("Multi-plate mixed config: user content stripped, slices OK", "[integr
     auto e = run_on(fixture("multi_plate_aggregate.3mf"), "multi");
     REQUIRE(e->stats().success);
     REQUIRE(cfg_len(e->config(), "post_process") == 0);
+}
+
+// --- S1: project-embedded presets are sanitized before packaging. ----------
+TEST_CASE("Embedded project presets are sanitized before packaging (S1)", "[integration][gcodesec]")
+{
+    const std::string injected = "/tmp/orca_test_gs_s1_injected.3mf";
+    const std::string pkg      = "/tmp/orca_test_gs_s1.gcode.3mf";
+    boost::filesystem::remove(injected);
+    boost::filesystem::remove(pkg);
+    make_embedded_preset_3mf(fixture("rce_postprocess.3mf"), injected);
+
+    auto e = run_on(injected, "s1");
+    REQUIRE(e->stats().success);
+    REQUIRE(e->exit_code() == 0);
+    REQUIRE(boost::filesystem::exists(pkg));
+
+    // The preset file itself still ships (project structure preserved), but
+    // the shell command and machine G-code payloads must be gone.
+    const std::string txt = extract_3mf_text(pkg, "Metadata/process_settings_1.config");
+    REQUIRE(txt.find("S1_PAYLOAD_SHOULD_NOT_SURVIVE") == std::string::npos);
+    REQUIRE(txt.find("S1_GCODE_SHOULD_NOT_SURVIVE") == std::string::npos);
+    // post_process is rewritten to an empty list instead of being dropped.
+    REQUIRE(txt.find("\"post_process\": []") != std::string::npos);
 }
