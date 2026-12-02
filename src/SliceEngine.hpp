@@ -105,6 +105,14 @@ public:
     // the normalized config.
     void normalize_loaded_config();
 
+    // Clamp flow-support labels to {standard, high_flow}. append_full_config()
+    // serializes filament/process/printer_flow_support with a raw comma join
+    // (unlike ordinary options, which escape whitespace), and
+    // process_flow_support is project-owned across the official process
+    // overwrite — a newline in a value emitted an arbitrary G-code line
+    // (2026-12-01 PoC). Called from normalize_loaded_config().
+    void sanitize_flow_support_labels();
+
     // Run only the load + preset-substitution prefix of the pipeline (load_3mf,
     // validate_printer_model, collect_config_warnings, load_system_presets,
     // ensure_presets_available, apply_preset_substitution), then stop — no geometry

@@ -449,6 +449,38 @@ void SliceEngine::normalize_loaded_config()
     // filament slot count (common in 3MFs whose AMS palette was edited).
     // See normalize_flush_volumes_matrix above.
     normalize_flush_volumes_matrix(m_config);
+
+    // (c) Flow-support labels are emitted by append_full_config() through a
+    // raw comma-join serializer (GCode.cpp serialize_gcode_config_option),
+    // so they must be known-safe before the G-code header is written.
+    sanitize_flow_support_labels();
+}
+
+void SliceEngine::sanitize_flow_support_labels()
+{
+    // Only "standard" and "high_flow" are valid flow variants; anything else
+    // is either corrupt or a payload. process_flow_support is project-owned
+    // and survives the official process overwrite, so a crafted 3MF can put
+    // an arbitrary string (newlines included) there. Clamp to the
+    // conservative default instead of rejecting, to keep files sliceable.
+    size_t clamped = 0;
+    for (const char* key : {"filament_flow_support", "process_flow_support", "printer_flow_support"})
+    {
+        auto* opt = m_config.option<ConfigOptionStrings>(key, false);
+        if (!opt)
+            continue;
+        for (std::string& value : opt->values)
+        {
+            if (value == "standard" || value == "high_flow")
+                continue;
+            value = "standard";
+            ++clamped;
+        }
+    }
+    if (clamped > 0)
+        BOOST_LOG_TRIVIAL(warning)
+            << "Clamped " << clamped
+            << " invalid flow-support label(s) to \"standard\": only standard/high_flow are valid";
 }
 
 namespace

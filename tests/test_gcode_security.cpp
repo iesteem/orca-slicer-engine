@@ -90,6 +90,24 @@ std::string extract_3mf_text(const std::string& pkg, const std::string& entry)
 // Whole-archive copy of `src` plus one project-embedded process preset whose
 // config carries host-side command payloads. The engine must sanitize that
 // preset before writing it into the delivered gcode.3mf (S1).
+void make_flow_support_injection_3mf(const std::string& src, const std::string& dst)
+{
+    boost::filesystem::remove(dst);
+    const std::string cmd =
+        "python3 -c \"import zipfile,json;"
+        "z=zipfile.ZipFile('" + src + "');"
+        "o=zipfile.ZipFile('" + dst + "','w',zipfile.ZIP_DEFLATED);"
+        "items=z.infolist();"
+        "data={i.filename:z.read(i.filename) for i in items};"
+        "k='Metadata/project_settings.config';"
+        "j=json.loads(data[k].decode('utf-8'));"
+        "j['process_flow_support']=['standard\\nM104 S310\\n;'];"
+        "data[k]=json.dumps(j).encode('utf-8');"
+        "[o.writestr(i,data[i.filename]) for i in items];"
+        "o.close()\"";
+    REQUIRE(std::system(cmd.c_str()) == 0);
+}
+
 void make_name_injection_3mf(const std::string& src, const std::string& dst)
 {
     boost::filesystem::remove(dst);
@@ -219,4 +237,23 @@ TEST_CASE("Object-name newline cannot inject G-code (label sanitization)", "[int
     // The payload stays inside the comment; no standalone command line.
     REQUIRE(gcode.find("\nM104 S309") == std::string::npos);
     REQUIRE(gcode.find("printing object Evil_M104 S309_;") != std::string::npos);
+}
+
+// --- Flow-support labels are raw-serialized in the G-code config echo. -----
+TEST_CASE("Flow-support labels cannot inject G-code via config echo", "[integration][gcodesec]")
+{
+    const std::string injected = "/tmp/orca_test_gs_flowinj_injected.3mf";
+    const std::string pkg      = "/tmp/orca_test_gs_flowinj.gcode.3mf";
+    boost::filesystem::remove(injected);
+    boost::filesystem::remove(pkg);
+    make_flow_support_injection_3mf(fixture("rce_postprocess.3mf"), injected);
+
+    auto e = run_on(injected, "flowinj");
+    REQUIRE(e->stats().success);
+    REQUIRE(e->exit_code() == 0);
+    REQUIRE(boost::filesystem::exists(pkg));
+
+    const std::string gcode = extract_3mf_text(pkg, "Metadata/plate_1.gcode");
+    REQUIRE(gcode.find("\nM104 S310") == std::string::npos);
+    REQUIRE(gcode.find("; process_flow_support = standard") != std::string::npos);
 }
