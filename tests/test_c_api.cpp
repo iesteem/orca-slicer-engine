@@ -657,21 +657,33 @@ TEST_CASE("C API: mixed_filament_used false when defined but never referenced", 
 TEST_CASE("C API: mixed filament via modifier reference and via painted facets", "[integration][capi][mixed]")
 {
     // Two more usage paths on the same 4-physical/3-virtual setup:
-    //   modifier fixture — a ParameterModifier part (and its object) carries
-    //     extruder=6; the flag must fire on the volume-level config.
+    //   modifier fixture — the object carries extruder=0; only the
+    //     ParameterModifier part carries extruder=6. The flag must fire on
+    //     the volume-level config.
     //   painted fixture  — extruder stays 0 everywhere; usage lives only in
     //     the mesh paint_color facet stream (mmu_segmentation used_states,
     //     virtual ids above 4), exercising the facet path of the detector.
-    struct Case { const char* fixture; const char* tag; };
-    for (const Case& c : {Case{"/mixed_filament_modifier_used.3mf", "mix_mod"},
-                          Case{"/mixed_filament_painted_used.3mf", "mix_paint"}})
+    //
+    // 2.5.0 baseline (fork commit 7fc457541f "Switch feature filaments to
+    // 0-based Default semantics", adopted 2026-12-03): wall/sparse/solid
+    // resolve through object override > global > object/part extruder >
+    // filament 1, and a modifier region inherits the parent's ALREADY-RESOLVED
+    // filament. The legacy modifier `extruder=6` is therefore still a
+    // DECLARATION reference (mixed_filament_used=true) but no longer forces
+    // the region onto the virtual slot — only the object's physical filament
+    // prints (1 slot). Painted facets and normal-part/object extruders still
+    // expand into physical components (>1 slots). The per-case flag pins that
+    // distinction so a future fork change cannot silently flip either path.
+    struct Case { const char* fixture; const char* tag; bool expands_to_physical; };
+    for (const Case& c : {Case{"/mixed_filament_modifier_used.3mf", "mix_mod", false},
+                          Case{"/mixed_filament_painted_used.3mf", "mix_paint", true}})
     {
         INFO("fixture: " << c.fixture);
         slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
         REQUIRE(ctx != nullptr);
 
         char stats[32768] = {0};
-        std::string out = std::string("/tmp/orca_capi_") + c.tag;
+        std::string out = testutil::tmp_base(std::string("capi_") + c.tag);
         std::string params = std::string(R"({"log_path":")") + out + ".log\"}";
         int rc = slic3r_slice(ctx, (std::string(ORCA_TEST_FIXTURE_DIR) + c.fixture).c_str(),
                               out.c_str(), params.c_str(), stats, sizeof(stats));
@@ -680,9 +692,14 @@ TEST_CASE("C API: mixed filament via modifier reference and via painted facets",
         auto j = nlohmann::json::parse(stats);
         REQUIRE(j["success"].get<bool>());
         REQUIRE(j["print_info_total"]["mixed_filament_used"].get<bool>() == true);
-        // The virtual slot expanded into physical components (multiple slots
-        // carry filament after component expansion).
-        REQUIRE(j["plates"][0]["filaments"].size() > 1);
+        if (c.expands_to_physical)
+            // Virtual ids are consumed directly by the painted/extruder path,
+            // so the components expand into multiple physical slots.
+            REQUIRE(j["plates"][0]["filaments"].size() > 1);
+        else
+            // Modifier-declared virtual reference under the 2.5.0 resolution
+            // chain: declaration-only, the object's physical filament prints.
+            REQUIRE(j["plates"][0]["filaments"].size() == 1);
 
         rm(out + ".gcode.3mf");
         rm(out + ".json");
