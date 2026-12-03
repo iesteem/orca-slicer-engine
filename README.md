@@ -190,6 +190,11 @@ Risk decisions from the 2026-11-13 external review (triaged at `5ca414b`):
   workers must enforce a total wall-clock limit externally (watchdog).
 - **The per-task temp dir is RAII-owned** (`TaskTempDirGuard`): created
   only after caller params validate, removed on every exit path.
+- **C API contexts share process-global libslic3r state** (documented
+  2026-12-02, smell E4): resources/data/temp directories and the log core are
+  process-wide; each successful `slic3r_create()` rebinds them for the whole
+  process. Use one resources root per process — a second context with a
+  different root silently changes the first context's runtime environment.
 - Output path collision checking is not atomic (check-then-write): callers
   running concurrent tasks must give each task its own output directory.
 

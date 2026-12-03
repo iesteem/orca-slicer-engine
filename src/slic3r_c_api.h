@@ -57,7 +57,14 @@ typedef struct slic3r_ctx_s slic3r_ctx_t;
     /* ---- Lifecycle ---- */
 
     /** Create a slicer context. resources_dir points to a resources root that contains profiles.
- *  Returns NULL on failure. */
+ *  Returns NULL on failure.
+ *
+ *  Process-global state (smell E4, documented 2026-12-02): libslic3r's
+ *  resources/data/temp directories and the Boost.Log core are process-wide.
+ *  Each successful create() rebinds them for the whole process, so a later
+ *  create() with a DIFFERENT resources root silently changes the runtime
+ *  environment of every earlier context. Intended use is one configuration
+ *  per process; do not hold two live contexts with different roots. */
     SLIC3R_API slic3r_ctx_t* slic3r_create(const char* resources_dir);
 
     /** Destroy a slicer context and free all resources. */

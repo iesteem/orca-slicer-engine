@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -199,16 +200,16 @@ SLIC3R_API slic3r_ctx_t* slic3r_create(const char* resources_dir)
         // without --log. Format matches the file sink for consistency.
         // Registered once per process: add_console_log appends a new sink to
         // the global core on every call, and multiple contexts in one process
-        // would duplicate every log line.
-        static bool console_sink_added = false;
-        if (!console_sink_added)
-        {
+        // would duplicate every log line. call_once (not a plain bool): two
+        // threads calling slic3r_create() concurrently would otherwise race on
+        // the flag and both register a sink (smell E4, 2026-12-02).
+        static std::once_flag console_sink_once;
+        std::call_once(console_sink_once, [] {
             boost::log::add_console_log(std::cerr,
                                         boost::log::keywords::format =
                                             (boost::log::expressions::stream << "[" << boost::log::trivial::severity << "]\t"
                                                                              << boost::log::expressions::smessage));
-            console_sink_added = true;
-        }
+        });
     }
     catch (...)
     {
