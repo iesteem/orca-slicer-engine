@@ -213,7 +213,7 @@ try:
     check("ranges 全链路 = 29 层", info["estimated_layers"] == 29, str(info["estimated_layers"]))
     check("layer_ranges_applied = True", info["layer_ranges_applied"] is True)
 
-    # CLI e2e：--json 契约——batch_benchmark.py 走 subprocess 解析该 JSON
+    # CLI e2e：--json 契约——外部消费方走 subprocess 解析该 JSON
     # （.get+默认值，estimated_layers/layer_factor/memory_risk 是其现役消费键，
     # 新增键必须保持 additive）；tris_per_layer/layer_height_* 目前无仓内消费方
     out = run_cli(p1)

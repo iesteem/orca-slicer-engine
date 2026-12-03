@@ -638,8 +638,8 @@ def _format_json_report(path: str, result: dict, mesh_info: dict) -> str:
     geom["shell_count"] = mesh_info.get("shell_count", 0)
     geom["bounding_box_mm"] = mesh_info.get("bounding_box_mm")
     geom["estimated_layers"] = mesh_info.get("estimated_layers", 0)
-    # additive JSON fields：下游消费方（batch_benchmark.py）以 .get+默认值
-    # 解析本 JSON——新增键安全，改名/删除键会破坏其解析
+    # additive JSON fields：本 JSON 是外部消费方的稳定契约，消费方以 .get+
+    # 默认值解析——新增键安全，改名/删除键会破坏其解析
     geom["tris_per_layer"] = mesh_info.get("tris_per_layer", 0)
     geom["layer_height_mm"] = mesh_info.get("layer_height_mm")
     geom["layer_height_source"] = mesh_info.get("layer_height_source")

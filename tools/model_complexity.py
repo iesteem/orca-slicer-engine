@@ -253,8 +253,8 @@ def score_model(total_triangles: int, config: dict = None,
                           0.2 mm assumption underestimates layer count ~2.5x
                           for 0.08 mm lithophane-class models and mis-buckets
                           memory_risk (see tools/3mf_score.py for the
-                          reference implementation). Time-only callers (e.g.
-                          tools/3mf_to_stl.py) may pass 0 = unknown.
+                          reference implementation). Time-only callers may
+                          pass 0 = unknown.
         object_count: Accepted for API compatibility, no longer affects index.
 
     Returns:
