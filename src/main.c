@@ -132,7 +132,8 @@ int main(int argc, char* argv[])
             printf("orca-slice-engine v%s\n", slic3r_version());
             printf("Usage: %s <input.3mf> [options]\n", argv[0]);
             printf("  -o, --output <path>   Output path (without extension)\n");
-            printf("  -f, --format <fmt>    gcode | gcode.3mf (default: gcode.3mf)\n");
+            printf("  -f, --format <fmt>    gcode.3mf (default). \"gcode\" was removed:\n");
+            printf("                        the engine always delivers a .gcode.3mf package\n");
             printf("  -r, --resources <dir> Resources directory\n");
             printf("  --log [file]         Log file path (without .log extension)\n");
             printf("                        Default: auto-derived from output path\n");
@@ -257,10 +258,22 @@ int main(int argc, char* argv[])
     }
 
     /* Reject unknown formats here instead of letting the engine silently
-     * map them to gcode.3mf (param-validation: never silently coerce). */
-    if (strcmp(format, "gcode") != 0 && strcmp(format, "gcode.3mf") != 0)
+     * map them to gcode.3mf (param-validation: never silently coerce).
+     * "gcode" (bare G-code artifact) was removed 2026-12-02 alongside the
+     * already-dead OutputFormat field: plate selection — the only mode that
+     * produced a bare .gcode — was removed 2026-11-11, so accepting the value
+     * promised an artifact the engine cannot produce. Reject explicitly,
+     * mirroring the removed -p/--plate, rather than silently ignore. */
+    if (strcmp(format, "gcode") == 0)
     {
-        fprintf(stderr, "Error: invalid value for -f/--format: '%s' (expected \"gcode\" or \"gcode.3mf\")\n", format);
+        fprintf(stderr, "Error: -f/--format gcode has been removed; the engine "
+                        "always delivers a .gcode.3mf package (use -f gcode.3mf "
+                        "or omit the option)\n");
+        return 1;
+    }
+    if (strcmp(format, "gcode.3mf") != 0)
+    {
+        fprintf(stderr, "Error: invalid value for -f/--format: '%s' (expected \"gcode.3mf\")\n", format);
         return 1;
     }
 

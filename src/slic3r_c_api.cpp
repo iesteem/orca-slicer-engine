@@ -128,12 +128,23 @@ static bool parse_params(const char* json_str, EngineConfig& cfg, std::string& e
         if (j.contains("format"))
         {
             std::string fmt = j["format"].get<std::string>();
-            if (fmt != "gcode" && fmt != "gcode.3mf")
+            if (fmt == "gcode")
             {
-                err_out = "format must be \"gcode\" or \"gcode.3mf\"";
+                // Rejected, not ignored (mirrors the removed CLI -p/--plate):
+                // plate selection was the only mode that ever produced a bare
+                // .gcode; the engine now always delivers the multi-plate
+                // .gcode.3mf package. Silently accepting "gcode" would promise
+                // an artifact the engine cannot produce (2026-12-02).
+                err_out = "format \"gcode\" has been removed; the engine always "
+                          "delivers a .gcode.3mf package (use \"gcode.3mf\" or omit the key)";
                 return false;
             }
-            cfg.format = (fmt == "gcode") ? OutputFormat::GCODE : OutputFormat::GCODE_3MF;
+            if (fmt != "gcode.3mf")
+            {
+                err_out = "format must be \"gcode.3mf\" (\"gcode\" was removed; "
+                          "unknown values are rejected)";
+                return false;
+            }
         }
         if (j.contains("cancel_file"))
             cfg.cancel_file = j["cancel_file"].get<std::string>();

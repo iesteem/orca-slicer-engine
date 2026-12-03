@@ -171,12 +171,36 @@ TEST_CASE("CLI: negative max-size rejected", "[integration][cli][validation]")
 
 TEST_CASE("CLI: unknown -f format rejected", "[integration][cli][validation]")
 {
+    const std::string base = testutil::tmp_base("cli_v_fmt_bogus");
     CliResult r = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" ORCA_TEST_RESOURCES_ROOT
-                          + "\" -o /tmp/orca_cli_v -f bogus");
+                          + "\" -o " + base + " -f bogus");
     INFO(r.out);
     REQUIRE(r.exited);
     REQUIRE(r.exit_code == 1);
     REQUIRE(r.out.find("format") != std::string::npos);
+}
+
+// "gcode" (bare G-code artifact) was removed 2026-12-02 with the already-dead
+// OutputFormat field: plate selection was the only mode that produced a bare
+// .gcode, and it was removed 2026-11-11. The CLI now rejects the value
+// explicitly instead of accepting it as a no-op — the artifact is always the
+// .gcode.3mf package.
+TEST_CASE("CLI: removed -f gcode rejected at parse time", "[integration][cli][validation]")
+{
+    const std::string base = testutil::tmp_base("cli_fmt");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
+
+    CliResult r = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" ORCA_TEST_RESOURCES_ROOT
+                          + "\" -o " + base + " -f gcode");
+    INFO(r.out);
+    REQUIRE(r.exited);
+    REQUIRE(r.exit_code == 1);
+    REQUIRE(r.out.find("removed") != std::string::npos);
+    REQUIRE(r.out.find("gcode.3mf") != std::string::npos);
+    // Rejection is at parse time: no artifact may be produced.
+    REQUIRE_FALSE(boost::filesystem::exists(base + ".gcode.3mf"));
 }
 
 // ============================================================================

@@ -87,7 +87,9 @@ typedef struct slic3r_ctx_s slic3r_ctx_t;
  *                                 // selection removed 2026-11-11 — the engine
  *                                 // always slices all plates, mirroring the
  *                                 // removed CLI -p/--plate)
- *   "format": "gcode.3mf",        // "gcode" | "gcode.3mf"; anything else is rejected
+ *   "format": "gcode.3mf",        // "gcode.3mf" only. "gcode" was removed
+ *                                 // 2026-12-02 (engine always packages
+ *                                 // .gcode.3mf); any other value is rejected
  *   "timeout_seconds": 0,         // >= 0; 0 = no timeout
  *   "max_size_mb": 0,             // >= 0; 0 = no limit. ABSENT key = engine
  *                                 // default 200 MB cap (EngineConfig) — omitting

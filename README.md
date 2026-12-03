@@ -99,7 +99,8 @@ commit lands; fresh clones pick it up automatically via
 orca-slice-engine <input.3mf> [options]
 
   -o, --output <path>   Output path (without extension, default: derived from input)
-  -f, --format <fmt>    Output format: gcode | gcode.3mf (default: gcode.3mf)
+  -f, --format <fmt>    Must be "gcode.3mf" (the default). "gcode" was removed:
+                        the engine always delivers a .gcode.3mf package
   -r, --resources <dir> Resources directory (or set ORCA_RESOURCES env var)
   -t, --timeout <sec>   Slicing timeout in seconds (0 = no limit). Note: enforced
                         BETWEEN plates — the current plate always finishes so its

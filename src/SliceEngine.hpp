@@ -24,7 +24,6 @@ struct EngineConfig
 {
     std::string input_file;
     std::string output_base; // -o value, empty = auto-derive from input name
-    OutputFormat format = OutputFormat::GCODE_3MF;
     std::string temp_dir; // temp directory for intermediate gcode files
     int timeout_seconds = 0; // 0 = no timeout; cloud service sets based on file size
     int max_size_mb = 200; // 0 = no limit; max input file size in megabytes

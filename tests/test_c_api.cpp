@@ -301,19 +301,27 @@ TEST_CASE("C API: unknown format rejected as args error", "[integration][capi][v
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
-    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE, "/tmp/orca_capi_v2",
+    const std::string base = testutil::tmp_base("capi_v2");
+    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE, base.c_str(),
                           R"({"format":"bogus"})", nullptr, 0);
     REQUIRE(rc == SLIC3R_ERR_ARGS);
     REQUIRE(std::string(slic3r_get_error(ctx)).find("format") != std::string::npos);
 
-    // The legal values must still be accepted (smoke: parse succeeds).
-    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, "/tmp/orca_capi_v2",
-                         R"({"format":"gcode"})", nullptr, 0) != SLIC3R_ERR_ARGS);
+    // "gcode" was removed 2026-12-02 (the engine always packages .gcode.3mf):
+    // rejected at parse time, not accepted as a no-op that promises a bare
+    // G-code artifact the engine cannot produce.
+    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, base.c_str(),
+                         R"({"format":"gcode"})", nullptr, 0) == SLIC3R_ERR_ARGS);
+    REQUIRE(std::string(slic3r_get_error(ctx)).find("removed") != std::string::npos);
 
-    rm("/tmp/orca_capi_v2.gcode.3mf");
-    rm("/tmp/orca_capi_v2.gcode");
-    rm("/tmp/orca_capi_v2.json");
-    rm("/tmp/orca_capi_v2.log");
+    // The remaining legal value must still be accepted (smoke: parse succeeds).
+    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, base.c_str(),
+                         R"({"format":"gcode.3mf"})", nullptr, 0) != SLIC3R_ERR_ARGS);
+
+    rm(base + ".gcode.3mf");
+    rm(base + ".gcode");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
