@@ -88,13 +88,19 @@ bool SliceEngine::validate_archive_safety()
         // The fork's Auxiliaries/ extractor prefers the 0x7075 Unicode extra
         // path over the ordinary name when the UTF-8 flag is clear. Validating
         // only the ordinary name is the B5 bypass. The API returns the decoded
-        // length without a terminator.
+        // length without a terminator, clamped to MIN(extra-length - 5,
+        // buffer_size - 1): a return at the buffer ceiling (4095 here) may be
+        // a silent prefix of a longer path, with no API signal to tell them
+        // apart, so the ceiling itself is rejected as truncation. Today the
+        // fork extractor reads this field with a 1024-byte buffer, so >1024
+        // paths are unusable downstream anyway, but this check must not depend
+        // on that coupling to stay safe.
         char extra_name[4096];
         const mz_uint extra_len =
             mz_zip_reader_get_filename_from_extra(&zip, i, extra_name, sizeof(extra_name));
         if (extra_len > 0)
         {
-            if (static_cast<size_t>(extra_len) >= sizeof(extra_name) ||
+            if (static_cast<size_t>(extra_len) >= sizeof(extra_name) - 1 ||
                 !orca::is_safe_archive_path(std::string_view(extra_name, extra_len)))
                 return reject("unsafe Unicode extra path", i);
         }

@@ -250,7 +250,12 @@ void add_log_file_sink(const std::string& file_path, unsigned int level)
         boost::system::error_code ec;
         const boost::filesystem::path log_parent =
             boost::filesystem::path(file_path).parent_path();
-        if (!log_parent.empty() && !boost::filesystem::exists(log_parent))
+        // Error-code overload: this probe exists to degrade to console-only,
+        // so a stat failure (e.g. EACCES on an ancestor) must not throw out of
+        // it. On error parent_exists is false; create_directories (also ec)
+        // then fails quietly and the fopen probe below reports the warning.
+        const bool parent_exists = boost::filesystem::exists(log_parent, ec);
+        if (!log_parent.empty() && !parent_exists)
             boost::filesystem::create_directories(log_parent, ec); // ec overload: never throws
         if (std::FILE* probe = std::fopen(file_path.c_str(), "a"))
         {

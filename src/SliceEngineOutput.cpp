@@ -647,14 +647,16 @@ void SliceEngine::finalise_statistics()
             if (issue.level == IssueLevel::error || issue.level == IssueLevel::serious_warning)
             {
                 m_stats.success = false;
-                // Same ratchet guard as the !has_output branch above:
-                // PREPROCESS(6) numerically exceeds SLICING(4)/EXPORT(5), so
-                // an unconditional mark would hijack the pipeline-semantic
-                // exit code a failed stage already recorded (observed
-                // 2026-11-16: PACKAGE_EXPORT_ERROR(5) re-labelled as 6 by
-                // this sweep). Gate on OK so the label only applies when no
-                // stage-specific code exists — m_stats.success is cleared
+                // m_any_error and m_error_type are a pair: mark_stage_failure
+                // sets both, so this global sweep sets the flag unconditionally
+                // too. Only set_error_type stays gated — PREPROCESS(6)
+                // numerically exceeds SLICING(4)/EXPORT(5), so an unconditional
+                // mark would hijack the pipeline-semantic exit code a failed
+                // stage already recorded (observed 2026-11-16:
+                // PACKAGE_EXPORT_ERROR(5) re-labelled as 6 by this sweep). The
+                // gate guards only the label; m_stats.success is cleared
                 // unconditionally either way.
+                m_any_error = true;
                 if (m_error_type == EXIT_OK)
                     set_error_type(EXIT_PREPROCESS_ERROR);
                 break;
