@@ -45,12 +45,11 @@
 | geom_below_bed_mostly.3mf | 2 对象下沉保留（min_z<0），arrange_order 真验证 |
 | geom_below_bed_oob.3mf | 同上 |
 | geom_partial_sink_ok.3mf | 部分沉床保留（-3 < 0 < 24） |
-| geom_partial_sink_oob.3mf | 同上 |
 | geom_fully_below_bed.3mf | 全沉床抬升 + OBJECT_BELOW_BED_ADJUSTED warning |
 | geom_straddle_empty_layers.3mf | 跨空层 |
 | geom_too_high.3mf | 超高（build-volume 阶段，预处理不失败） |
 | geom_defects_cabin.3mf | 几何缺陷全 warning 不阻断（SELF_INTERSECT 等） |
-| slice_oob_fail.3mf / slice_too_high_oob_fail.3mf | e2e 越界/超高失败路径 |
+| slice_oob_fail.3mf | e2e 越界失败路径（build-volume XY，rc 非零） |
 | u1_preset_test.3mf | 单对象单实例，Z-bake 分支命中 |
 | geom_nan_offset_reset_ok.3mf | P-37 翻绿路径（geom_above_bed_ok.3mf 解包重打包，仅 build item transform z 改字面 `"-nan(ind)"`，其余逐字节保留）：护栏把非有限偏移分量归零 → 立方体落床全切 rc=0 + INSTANCE_OFFSET_NON_FINITE warning；旧代码 z 域塌缩甩出构建体积，rc=0 不可达（Case 35） |
 
