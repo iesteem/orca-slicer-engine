@@ -13,34 +13,27 @@
 
 #include <catch_amalgamated.hpp>
 
-#include <memory>
 #include <string>
-#include <vector>
-
-#include "libslic3r/Utils.hpp"
 
 #include "Types.hpp"                   // IssueLevel, EXIT_PREPROCESS_ERROR
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
 
-// Run the full pipeline; return engine for inspection.
+// Run the full pipeline; return engine for inspection. The base is derived from
+// the fixture stem so each case owns a distinct /tmp path.
 EngineRun run_on(const std::string& input_file)
 {
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
+    std::string stem = input_file.substr(input_file.find_last_of('/') + 1);
+    const size_t dot = stem.rfind('.');
+    if (dot != std::string::npos)
+        stem.erase(dot);
 
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-
+    const std::string base = testutil::tmp_base("printer_reject_" + stem);
     EngineRun r;
-    r.engine = std::make_unique<SliceEngine>(cfg, r.temp_files);
-    r.engine->run();
+    testutil::run_engine_on(r, input_file, base);
     return r;
 }
 

@@ -29,36 +29,9 @@
 #include "Types.hpp"                   // IssueLevel, EXIT_PREPROCESS_ERROR
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
-
-EngineRun run_on(const std::string& input_file, const char* tag)
-{
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = std::string("/tmp/orca_test_seq_") + tag;
-
-    EngineRun r;
-    r.engine = std::make_unique<SliceEngine>(cfg, r.temp_files);
-    r.engine->run();
-    return r;
-}
-
-bool has_error_issue(const SliceOutputStats& s, const std::string& code, int plate_id = -1)
-{
-    for (const auto& iss : s.issues)
-        if (iss.code == code && iss.level == IssueLevel::error
-            && (plate_id < 0 || iss.plate_id == plate_id))
-            return true;
-    return false;
-}
 
 std::string fixture(const char* name)
 {
@@ -70,32 +43,40 @@ std::string fixture(const char* name)
 
 TEST_CASE("Global by-object with plate by-layer override slices OK", "[integration][seq]")
 {
-    auto e = run_on(fixture("global_by_object_plate_by_layer_ok.3mf"), "gobj_pl");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("global_by_object_plate_by_layer_ok.3mf"),
+                            testutil::tmp_base("print_sequence_gobj_pl"));
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
-    REQUIRE_FALSE(has_error_issue(e->stats(), "PRINT_BY_OBJECT_CAUTION"));
+    REQUIRE_FALSE(testutil::has_issue_error(e->stats(), "PRINT_BY_OBJECT_CAUTION"));
 }
 
 // --- Failure: plate declares by-object under global by-layer. --------------
 
 TEST_CASE("Plate by-object under global by-layer is blocked", "[integration][seq]")
 {
-    auto e = run_on(fixture("global_by_layer_plate_by_object_fail.3mf"), "glyr_pobj");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("global_by_layer_plate_by_object_fail.3mf"),
+                            testutil::tmp_base("print_sequence_glyr_pobj"));
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->any_error());
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
     // Internal plate ids are 0-based (JSON export adds 1).
-    REQUIRE(has_error_issue(e->stats(), "PRINT_BY_OBJECT_CAUTION", /*plate_id=*/0));
+    REQUIRE(testutil::has_plate_issue(e->stats(), /*plate_id=*/0, "PRINT_BY_OBJECT_CAUTION",
+                                      IssueLevel::error));
 }
 
 // --- Partial failure: one blocked plate fails the whole job. ---------------
 
 TEST_CASE("Mixed plates: by-object plate blocks, by-layer plate slices", "[integration][seq]")
 {
-    auto e = run_on(fixture("mixed_plates_partial_fail.3mf"), "mixed");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("mixed_plates_partial_fail.3mf"),
+                            testutil::tmp_base("print_sequence_mixed"));
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "PRINT_BY_OBJECT_CAUTION", /*plate_id=*/0));
+    REQUIRE(testutil::has_plate_issue(e->stats(), /*plate_id=*/0, "PRINT_BY_OBJECT_CAUTION",
+                                      IssueLevel::error));
     // Plate 2 (by-layer, internal id 1) still slices; only plate 1 is blocked.
     REQUIRE(e->stats().plates.size() == 2);
     REQUIRE_FALSE(e->stats().plates[0].success);

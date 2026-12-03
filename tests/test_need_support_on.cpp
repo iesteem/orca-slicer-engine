@@ -37,14 +37,14 @@
 #include "Types.hpp"                   // IssueLevel, EXIT_POSTPROCESS_ERROR
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
 
-// Same shape as test_unsupported.cpp's run_on, with the stale-artifact
-// pre-clean from test_slice_e2e.cpp: a leftover gcode.3mf from a killed
-// previous run must not satisfy the non-existence assertions below.
+// EngineRun plus the artifact path derived from the same base string. The
+// base is process-unique, so a cross-process leftover cannot exist; the
+// pre-clean only keeps the path clean if the case is re-executed in-process
+// (an occupied path would silently relocate the output, P-17 trap).
 struct NeedSupportRun
 {
     EngineRun run;      // destruction order: engine before temp_files
@@ -53,32 +53,16 @@ struct NeedSupportRun
 
 NeedSupportRun run_on(const std::string& input_file, const char* tag)
 {
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    std::string base = std::string("/tmp/orca_test_needsupport_") + tag;
+    const std::string base = testutil::tmp_base(std::string("needsupport_") + tag);
     boost::system::error_code ec;
     boost::filesystem::remove(base + ".gcode.3mf", ec);
-
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = base;
+    boost::filesystem::remove(base + ".json", ec);
+    boost::filesystem::remove(base + ".log", ec);
 
     NeedSupportRun r;
-    r.run.engine = std::make_unique<SliceEngine>(cfg, r.run.temp_files);
-    r.run.engine->run();
+    testutil::run_engine_on(r.run, input_file, base);
     r.output_file = base + ".gcode.3mf";
     return r;
-}
-
-bool has_plate_issue(const SliceOutputStats& s, int plate_id, const std::string& code, IssueLevel level)
-{
-    for (const auto& iss : s.issues)
-        if (iss.plate_id == plate_id && iss.code == code && iss.level == level)
-            return true;
-    return false;
 }
 
 } // namespace
@@ -118,6 +102,8 @@ TEST_CASE("Floating regions with support off: rc=7 error, not a dismissable warn
 
     // The generic sinks must NOT have swallowed a copy: before the
     // escalation this exact warning landed in PRINT_WARNING as level=warning.
-    REQUIRE_FALSE(has_plate_issue(e.run->stats(), 0, "PRINT_NEED_SUPPORT_ON", IssueLevel::warning));
-    REQUIRE_FALSE(has_plate_issue(e.run->stats(), 0, "PRINT_WARNING", IssueLevel::warning));
+    REQUIRE_FALSE(testutil::has_plate_issue(e.run->stats(), 0, "PRINT_NEED_SUPPORT_ON",
+                                            IssueLevel::warning));
+    REQUIRE_FALSE(testutil::has_plate_issue(e.run->stats(), 0, "PRINT_WARNING",
+                                            IssueLevel::warning));
 }

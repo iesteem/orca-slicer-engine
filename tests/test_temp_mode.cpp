@@ -19,43 +19,22 @@
 
 #include <catch_amalgamated.hpp>
 
-#include <memory>
 #include <string>
 #include <vector>
-
-#include "libslic3r/Utils.hpp"
 
 #include "Types.hpp"                   // IssueLevel, EXIT_PREPROCESS_ERROR
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
 
 EngineRun run_on(const std::string& input_file, const char* tag)
 {
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = std::string("/tmp/orca_test_tm_") + tag;
-
+    const std::string base = testutil::tmp_base(std::string("tm_") + tag);
     EngineRun r;
-    r.engine = std::make_unique<SliceEngine>(cfg, r.temp_files);
-    r.engine->run();
+    testutil::run_engine_on(r, input_file, base);
     return r;
-}
-
-bool has_error_issue(const SliceOutputStats& s, const std::string& code)
-{
-    for (const auto& iss : s.issues)
-        if (iss.code == code && iss.level == IssueLevel::error)
-            return true;
-    return false;
 }
 
 // Engine-side plate_id is 0-based (JsonReport adds 1 for the JSON schema).
@@ -82,7 +61,7 @@ TEST_CASE("ABS+PLA multi-plate high-low-temp mix fails", "[integration][tempmode
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->any_error());
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 TEST_CASE("PLA+ABS with tower conflict fails on temp mix", "[integration][tempmode]")
@@ -90,7 +69,7 @@ TEST_CASE("PLA+ABS with tower conflict fails on temp mix", "[integration][tempmo
     auto e = run_on(fixture("pla_abs_tower_conflict_fail.3mf"), "tower");
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 TEST_CASE("PLA+ABS high-low-temp mix fails", "[integration][tempmode]")
@@ -98,7 +77,7 @@ TEST_CASE("PLA+ABS high-low-temp mix fails", "[integration][tempmode]")
     auto e = run_on(fixture("pla_abs_mixed_fail.3mf"), "plxabs");
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 // --- Object-level feature-filament keys (desktop Plater source ②). ---------
@@ -113,7 +92,7 @@ TEST_CASE("Object-level sparse-infill ABS + PLA body must fail temp mix",
     auto e = run_on(fixture("obj_feature_sparse_infill_abs_fail.3mf"), "obj_sp");
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 TEST_CASE("Object-level wall ABS + PLA body must fail temp mix",
@@ -122,7 +101,7 @@ TEST_CASE("Object-level wall ABS + PLA body must fail temp mix",
     auto e = run_on(fixture("obj_feature_wall_abs_fail.3mf"), "obj_wl");
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 TEST_CASE("Object-level solid-infill ABS + PLA body must fail temp mix",
@@ -131,7 +110,7 @@ TEST_CASE("Object-level solid-infill ABS + PLA body must fail temp mix",
     auto e = run_on(fixture("obj_feature_solid_infill_abs_fail.3mf"), "obj_so");
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 // --- Part-level feature-filament keys (desktop Plater source ③). ------------
@@ -144,7 +123,7 @@ TEST_CASE("Part-level sparse-infill ABS + PLA body must fail temp mix",
     auto e = run_on(fixture("part_feature_sparse_infill_abs_fail.3mf"), "prt_sp");
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 TEST_CASE("Part-level solid-infill ABS + PLA body must fail temp mix",
@@ -153,7 +132,7 @@ TEST_CASE("Part-level solid-infill ABS + PLA body must fail temp mix",
     auto e = run_on(fixture("part_feature_solid_infill_abs_fail.3mf"), "prt_so");
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 TEST_CASE("Part-level wall ABS + PLA body must fail temp mix",
@@ -162,7 +141,7 @@ TEST_CASE("Part-level wall ABS + PLA body must fail temp mix",
     auto e = run_on(fixture("part_feature_wall_abs_fail.3mf"), "prt_wl");
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 // --- Modifier volume (desktop Plater source ③, no is_model_part filter). ----
@@ -175,7 +154,7 @@ TEST_CASE("Modifier-volume ABS extruder + PLA body must fail temp mix",
     auto e = run_on(fixture("modifier_extruder_abs_fail.3mf"), "mod_ex");
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 // --- Layer-height range filaments (engine-only source, P-33). ---------------
@@ -192,7 +171,7 @@ TEST_CASE("Layer-range ABS band + PLA body must fail temp mix",
     auto e = run_on(fixture("range_feature_abs_fail.3mf"), "rng_abs");
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 TEST_CASE("Layer-range same-temperature band must not fail temp mix",
@@ -201,7 +180,7 @@ TEST_CASE("Layer-range same-temperature band must not fail temp mix",
     auto e = run_on(fixture("range_same_temp_ok.3mf"), "rng_same");
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
-    REQUIRE_FALSE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE_FALSE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 // --- Guard: the fix must NOT over-collect. ----------------------------------
@@ -214,7 +193,7 @@ TEST_CASE("Idle high-temp slot must not fail temp mix", "[integration][tempmode]
     auto e = run_on(fixture("unused_abs_slot_ok.3mf"), "idle_abs");
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
-    REQUIRE_FALSE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE_FALSE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 TEST_CASE("Second same-temperature slot referenced by feature key must not fail",
@@ -223,7 +202,7 @@ TEST_CASE("Second same-temperature slot referenced by feature key must not fail"
     auto e = run_on(fixture("obj_feature_same_temp_ok.3mf"), "same_tp");
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
-    REQUIRE_FALSE(has_error_issue(e->stats(), "FILAMENT_TEMP_MIXING"));
+    REQUIRE_FALSE(testutil::has_issue_error(e->stats(), "FILAMENT_TEMP_MIXING"));
 }
 
 // --- Guard: per-plate attribution must survive the fix. ---------------------

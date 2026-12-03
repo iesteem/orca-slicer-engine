@@ -26,43 +26,9 @@
 #include "Types.hpp"                   // IssueLevel, EXIT_PREPROCESS_ERROR
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
-
-EngineRun run_on(const std::string& input_file, const char* tag)
-{
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = std::string("/tmp/orca_test_bnd_") + tag;
-
-    EngineRun r;
-    r.engine = std::make_unique<SliceEngine>(cfg, r.temp_files);
-    r.engine->run();
-    return r;
-}
-
-bool has_issue(const SliceOutputStats& s, const std::string& code, IssueLevel level)
-{
-    for (const auto& iss : s.issues)
-        if (iss.code == code && iss.level == level)
-            return true;
-    return false;
-}
-
-bool has_issue_starting_with(const SliceOutputStats& s, const std::string& prefix)
-{
-    for (const auto& iss : s.issues)
-        if (iss.code.rfind(prefix, 0) == 0)
-            return true;
-    return false;
-}
 
 std::string fixture(const char* name)
 {
@@ -73,12 +39,15 @@ std::string fixture(const char* name)
 TEST_CASE("Nozzle=0 rejected: official preset not found", "[integration][boundary]")
 {
     // nozzle_diameter=0 -> the official U1 preset lookup by nozzle fails.
-    auto e = run_on(fixture("nozzle_oob.3mf"), "nozzle");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("nozzle_oob.3mf"),
+                            testutil::tmp_base("boundary_nozzle"));
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_issue(e->stats(), "PRINTER_PRESET_LOAD_ERROR", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(e->stats(), "PRINTER_PRESET_LOAD_ERROR",
+                                      IssueLevel::error));
     // Config-range warnings also fire but do not change the outcome.
-    REQUIRE(has_issue_starting_with(e->stats(), "CONFIG_INVALID_"));
+    REQUIRE(testutil::has_issue_prefix(e->stats(), "CONFIG_INVALID_"));
 }
 
 TEST_CASE("Layer-height=0 warned but not blocked (filename divergence)", "[integration][boundary]")
@@ -86,10 +55,13 @@ TEST_CASE("Layer-height=0 warned but not blocked (filename divergence)", "[integ
     // Fixture name predicts "越界检测" (rejection), but layer_height=0 only
     // emits a CONFIG_INVALID_layer_height warning; slicing succeeds (exit 0).
     // Config-range warnings are advisory here, not blocking. Measured outcome.
-    auto e = run_on(fixture("layer_height_oob.3mf"), "lh");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("layer_height_oob.3mf"),
+                            testutil::tmp_base("boundary_lh"));
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
-    REQUIRE(has_issue(e->stats(), "CONFIG_INVALID_layer_height", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(e->stats(), "CONFIG_INVALID_layer_height",
+                                      IssueLevel::warning));
 }
 
 TEST_CASE("Temperature=999 overwritten by filament preset, slices OK", "[integration][boundary]")
@@ -101,9 +73,11 @@ TEST_CASE("Temperature=999 overwritten by filament preset, slices OK", "[integra
     // succeeds (exit 0) with no CONFIG_INVALID warning. The filename describes
     // DESKTOP behavior (no substitution -> detects 999), not cloud behavior.
     // This is intended, not a gap.
-    auto e = run_on(fixture("temp_oob.3mf"), "temp");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("temp_oob.3mf"),
+                            testutil::tmp_base("boundary_temp"));
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
     // No config-range warning: the out-of-range 999 was replaced before slicing.
-    REQUIRE_FALSE(has_issue_starting_with(e->stats(), "CONFIG_INVALID_"));
+    REQUIRE_FALSE(testutil::has_issue_prefix(e->stats(), "CONFIG_INVALID_"));
 }

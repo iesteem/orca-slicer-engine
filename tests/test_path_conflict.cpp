@@ -15,47 +15,25 @@
 
 #include <catch_amalgamated.hpp>
 
-#include <memory>
 #include <string>
 #include <vector>
 
 #include <boost/filesystem.hpp>
 
-#include "libslic3r/Utils.hpp"
-
 #include "Types.hpp"                   // IssueLevel, EXIT_POSTPROCESS_ERROR
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
 
-// Run full pipeline, output to /tmp. Returns engine for inspection.
-EngineRun run_on(const std::string& input_file, const char* tag)
+// Run full pipeline. output_base comes from the caller's testutil::tmp_base so
+// concurrent test processes never share an artifact path.
+EngineRun run_on(const std::string& input_file, const std::string& output_base)
 {
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = std::string("/tmp/orca_test_pc_") + tag;
-
     EngineRun r;
-    r.engine = std::make_unique<SliceEngine>(cfg, r.temp_files);
-    r.engine->run();
+    testutil::run_engine_on(r, input_file, output_base);
     return r;
-}
-
-// True if an issue with the given code at the given level is present.
-bool has_issue(const SliceOutputStats& s, const std::string& code, IssueLevel level)
-{
-    for (const auto& iss : s.issues)
-        if (iss.code == code && iss.level == level)
-            return true;
-    return false;
 }
 
 // The common path-conflict outcome: a plate is produced but marked unusable,
@@ -70,33 +48,37 @@ void assert_toolpath_conflict(const SliceEngine& e)
     REQUIRE_FALSE(e.stats().success);
 
     // The conflict is surfaced as a serious_warning.
-    REQUIRE(has_issue(e.stats(), "TOOLPATH_CONFLICT", IssueLevel::serious_warning));
+    REQUIRE(testutil::has_issue_level(e.stats(), "TOOLPATH_CONFLICT", IssueLevel::serious_warning));
 }
 } // namespace
 
 TEST_CASE("Toolpath conflict (multi-plate) blocks output", "[integration][pathconflict]")
 {
-    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/toolpath_conflict_fail.3mf", "tp_fail");
+    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/toolpath_conflict_fail.3mf",
+                    testutil::tmp_base("pc_tp_fail"));
     assert_toolpath_conflict(*e);
     // This fixture also escalates print-by-object collisions to error.
-    REQUIRE(has_issue(e->stats(), "PRINT_BY_OBJECT_CAUTION", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(e->stats(), "PRINT_BY_OBJECT_CAUTION", IssueLevel::error));
 }
 
 TEST_CASE("Toolpath conflict (self-overlap) blocks output", "[integration][pathconflict]")
 {
-    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/conflict_serious_warning_2.3mf", "sw2");
+    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/conflict_serious_warning_2.3mf",
+                    testutil::tmp_base("pc_sw2"));
     assert_toolpath_conflict(*e);
 }
 
 TEST_CASE("Toolpath conflict (frame/side) blocks output", "[integration][pathconflict]")
 {
-    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/conflict_trigger_warning.3mf", "trig");
+    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/conflict_trigger_warning.3mf",
+                    testutil::tmp_base("pc_trig"));
     assert_toolpath_conflict(*e);
 }
 
 TEST_CASE("Toolpath conflict (too close, 168 layers) blocks output", "[integration][pathconflict]")
 {
-    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/too_close_84_fail.3mf", "close84");
+    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/too_close_84_fail.3mf",
+                    testutil::tmp_base("pc_close84"));
     assert_toolpath_conflict(*e);
 }
 
@@ -109,10 +91,11 @@ TEST_CASE("Spiral-lift near boundary downgrades to warning, slices OK", "[integr
     // Model sits within the 3.5mm spiral-lift clearance of the bed edge: the
     // serious_warning is downgraded to a plain warning and slicing succeeds.
     // Verified live 2026-08-21: exit 0, SPIRAL_LIFT_NEAR_BOUNDARY warning.
-    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/spiral_lift_near_boundary.3mf", "spiral");
+    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/spiral_lift_near_boundary.3mf",
+                    testutil::tmp_base("pc_spiral"));
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
-    REQUIRE(has_issue(e->stats(), "SPIRAL_LIFT_NEAR_BOUNDARY", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(e->stats(), "SPIRAL_LIFT_NEAR_BOUNDARY", IssueLevel::warning));
 }
 
 
@@ -124,7 +107,8 @@ TEST_CASE("Spiral-lift near boundary downgrades to warning, slices OK", "[integr
 // packaging. Existing conflict fixtures are single-plate / all-fail shapes.
 TEST_CASE("10-plate project: 2 conflict plates fail, 8 clean siblings succeed", "[integration][pathconflict][multiplate]")
 {
-    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/multi_plate_conflict_514d.3mf", "p514d");
+    const std::string base = testutil::tmp_base("pc_p514d");
+    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/path_conflict/multi_plate_conflict_514d.3mf", base);
 
     assert_toolpath_conflict(*e);
 
@@ -142,5 +126,5 @@ TEST_CASE("10-plate project: 2 conflict plates fail, 8 clean siblings succeed", 
     REQUIRE(failed == 2);
 
     // All-or-nothing: no gcode.3mf despite 8 successful plates.
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_test_pc_p514d.gcode.3mf"));
+    REQUIRE_FALSE(boost::filesystem::exists(base + ".gcode.3mf"));
 }

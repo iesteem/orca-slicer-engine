@@ -31,27 +31,9 @@
 #include "Types.hpp"                   // Issue, IssueLevel
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
-
-EngineRun run_on(const std::string& input_file, const char* tag)
-{
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = std::string("/tmp/orca_test_gs_") + tag;
-
-    EngineRun r;
-    r.engine = std::make_unique<SliceEngine>(cfg, r.temp_files);
-    r.engine->run();
-    return r;
-}
 
 // Serialized length of a config key's value (works for scalar and vector opts).
 size_t cfg_len(const Slic3r::DynamicPrintConfig& c, const std::string& key)
@@ -60,31 +42,9 @@ size_t cfg_len(const Slic3r::DynamicPrintConfig& c, const std::string& key)
     return opt ? opt->serialize().size() : 0;
 }
 
-// (2026-11-06) a `has_issue(stats, code)` helper used to live here, copied
-// from test_file_validation.cpp but never referenced — dead on arrival and a
-// dormant instance of the file_validation/gcode_security same-name-opposite-
-// semantics trap (smell D3, batch 5 owns the file_validation side).
-
 std::string fixture(const char* name)
 {
     return std::string(ORCA_TEST_FIXTURE_DIR) + "/gcode_security/" + name;
-}
-
-// Read one text entry from the packaged .gcode.3mf. libzip is not linked into
-// the test binary; shell out to python3 (same pattern as test_high_flow.cpp).
-std::string extract_3mf_text(const std::string& pkg, const std::string& entry)
-{
-    const std::string tmp = "/tmp/orca_test_gs_extract.txt";
-    boost::filesystem::remove(tmp);
-    const std::string cmd =
-        "python3 -c \"import zipfile,sys;"
-        "z=zipfile.ZipFile('" + pkg + "');"
-        "sys.exit(1) if '" + entry + "' not in z.namelist() else "
-        "open('" + tmp + "','wb').write(z.read('" + entry + "'))\"";
-    REQUIRE(std::system(cmd.c_str()) == 0);
-    std::ifstream f(tmp, std::ios::binary);
-    REQUIRE(f.good());
-    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
 // Whole-archive copy of `src` plus one project-embedded process preset whose
@@ -152,7 +112,9 @@ TEST_CASE("Hostile post_process scripts are stripped (RCE prevention)", "[integr
 {
     // Fixture carries python3 reverse-shell + perl netcat backdoor in
     // post_process. The engine must clear it completely.
-    auto e = run_on(fixture("rce_postprocess.3mf"), "rce");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("rce_postprocess.3mf"),
+                            testutil::tmp_base("gcodesec_rce"));
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
 
@@ -168,8 +130,12 @@ TEST_CASE("User machine G-code replaced by official preset", "[integration][gcod
     // After substitution these keys hold the OFFICIAL preset value (non-empty,
     // identical across fixtures that differ only in user gcode), proving the
     // user value did not survive.
-    auto e1 = run_on(fixture("custom_start_gcode.3mf"), "g_start");
-    auto e2 = run_on(fixture("custom_end_gcode.3mf"), "g_end");
+    EngineRun e1;
+    testutil::run_engine_on(e1, fixture("custom_start_gcode.3mf"),
+                            testutil::tmp_base("gcodesec_g_start"));
+    EngineRun e2;
+    testutil::run_engine_on(e2, fixture("custom_end_gcode.3mf"),
+                            testutil::tmp_base("gcodesec_g_end"));
     REQUIRE(e1->stats().success);
     REQUIRE(e2->stats().success);
 
@@ -183,7 +149,9 @@ TEST_CASE("User machine G-code replaced by official preset", "[integration][gcod
 
 TEST_CASE("Custom pause / sequential G-code stripped to official", "[integration][gcodesec]")
 {
-    auto e = run_on(fixture("custom_pause.3mf"), "pause");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("custom_pause.3mf"),
+                            testutil::tmp_base("gcodesec_pause"));
     REQUIRE(e->stats().success);
     // post_process is the shell vector — must be empty even for these.
     REQUIRE(cfg_len(e->config(), "post_process") == 0);
@@ -191,7 +159,9 @@ TEST_CASE("Custom pause / sequential G-code stripped to official", "[integration
 
 TEST_CASE("Multi-plate mixed config: user content stripped, slices OK", "[integration][gcodesec]")
 {
-    auto e = run_on(fixture("multi_plate_aggregate.3mf"), "multi");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("multi_plate_aggregate.3mf"),
+                            testutil::tmp_base("gcodesec_multi"));
     REQUIRE(e->stats().success);
     REQUIRE(cfg_len(e->config(), "post_process") == 0);
 }
@@ -199,20 +169,26 @@ TEST_CASE("Multi-plate mixed config: user content stripped, slices OK", "[integr
 // --- S1: project-embedded presets are sanitized before packaging. ----------
 TEST_CASE("Embedded project presets are sanitized before packaging (S1)", "[integration][gcodesec]")
 {
-    const std::string injected = "/tmp/orca_test_gs_s1_injected.3mf";
-    const std::string pkg      = "/tmp/orca_test_gs_s1.gcode.3mf";
-    boost::filesystem::remove(injected);
-    boost::filesystem::remove(pkg);
+    const std::string base     = testutil::tmp_base("gcodesec_s1");
+    const std::string injected = base + "_injected.3mf";
+    const std::string pkg      = base + ".gcode.3mf";
+    boost::system::error_code ec;
+    boost::filesystem::remove(injected, ec);
+    boost::filesystem::remove(pkg, ec);
+    boost::filesystem::remove(base + ".json", ec);
+    boost::filesystem::remove(base + ".log", ec);
     make_embedded_preset_3mf(fixture("rce_postprocess.3mf"), injected);
 
-    auto e = run_on(injected, "s1");
+    EngineRun e;
+    testutil::run_engine_on(e, injected, base);
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
     REQUIRE(boost::filesystem::exists(pkg));
 
     // The preset file itself still ships (project structure preserved), but
     // the shell command and machine G-code payloads must be gone.
-    const std::string txt = extract_3mf_text(pkg, "Metadata/process_settings_1.config");
+    const std::string txt = testutil::extract_3mf_entry(pkg,
+                                                        "Metadata/process_settings_1.config");
     REQUIRE(txt.find("S1_PAYLOAD_SHOULD_NOT_SURVIVE") == std::string::npos);
     REQUIRE(txt.find("S1_GCODE_SHOULD_NOT_SURVIVE") == std::string::npos);
     // post_process is rewritten to an empty list instead of being dropped.
@@ -222,18 +198,23 @@ TEST_CASE("Embedded project presets are sanitized before packaging (S1)", "[inte
 // --- Object-name newline must not escape the G-code comment. ---------------
 TEST_CASE("Object-name newline cannot inject G-code (label sanitization)", "[integration][gcodesec]")
 {
-    const std::string injected = "/tmp/orca_test_gs_nameinj_injected.3mf";
-    const std::string pkg      = "/tmp/orca_test_gs_nameinj.gcode.3mf";
-    boost::filesystem::remove(injected);
-    boost::filesystem::remove(pkg);
+    const std::string base     = testutil::tmp_base("gcodesec_nameinj");
+    const std::string injected = base + "_injected.3mf";
+    const std::string pkg      = base + ".gcode.3mf";
+    boost::system::error_code ec;
+    boost::filesystem::remove(injected, ec);
+    boost::filesystem::remove(pkg, ec);
+    boost::filesystem::remove(base + ".json", ec);
+    boost::filesystem::remove(base + ".log", ec);
     make_name_injection_3mf(fixture("rce_postprocess.3mf"), injected);
 
-    auto e = run_on(injected, "nameinj");
+    EngineRun e;
+    testutil::run_engine_on(e, injected, base);
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
     REQUIRE(boost::filesystem::exists(pkg));
 
-    const std::string gcode = extract_3mf_text(pkg, "Metadata/plate_1.gcode");
+    const std::string gcode = testutil::extract_3mf_entry(pkg, "Metadata/plate_1.gcode");
     // The payload stays inside the comment; no standalone command line.
     REQUIRE(gcode.find("\nM104 S309") == std::string::npos);
     REQUIRE(gcode.find("printing object Evil_M104 S309_;") != std::string::npos);
@@ -242,18 +223,23 @@ TEST_CASE("Object-name newline cannot inject G-code (label sanitization)", "[int
 // --- Flow-support labels are raw-serialized in the G-code config echo. -----
 TEST_CASE("Flow-support labels cannot inject G-code via config echo", "[integration][gcodesec]")
 {
-    const std::string injected = "/tmp/orca_test_gs_flowinj_injected.3mf";
-    const std::string pkg      = "/tmp/orca_test_gs_flowinj.gcode.3mf";
-    boost::filesystem::remove(injected);
-    boost::filesystem::remove(pkg);
+    const std::string base     = testutil::tmp_base("gcodesec_flowinj");
+    const std::string injected = base + "_injected.3mf";
+    const std::string pkg      = base + ".gcode.3mf";
+    boost::system::error_code ec;
+    boost::filesystem::remove(injected, ec);
+    boost::filesystem::remove(pkg, ec);
+    boost::filesystem::remove(base + ".json", ec);
+    boost::filesystem::remove(base + ".log", ec);
     make_flow_support_injection_3mf(fixture("rce_postprocess.3mf"), injected);
 
-    auto e = run_on(injected, "flowinj");
+    EngineRun e;
+    testutil::run_engine_on(e, injected, base);
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
     REQUIRE(boost::filesystem::exists(pkg));
 
-    const std::string gcode = extract_3mf_text(pkg, "Metadata/plate_1.gcode");
+    const std::string gcode = testutil::extract_3mf_entry(pkg, "Metadata/plate_1.gcode");
     REQUIRE(gcode.find("\nM104 S310") == std::string::npos);
     REQUIRE(gcode.find("; process_flow_support = standard") != std::string::npos);
 }

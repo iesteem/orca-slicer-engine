@@ -28,29 +28,11 @@
 #include "Types.hpp"
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
+#include "TestHelpers.hpp"
 
 using Catch::Approx;
 
-static const char* kResources = ORCA_TEST_RESOURCES;
-
 namespace {
-
-EngineRun run_on(const std::string& input_file, const char* tag)
-{
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = std::string("/tmp/orca_test_fc_") + tag;
-
-    EngineRun r;
-    r.engine = std::make_unique<SliceEngine>(cfg, r.temp_files);
-    r.engine->run();
-    return r;
-}
 
 // Set of extruder IDs that a plate used (from filament_used_g keys).
 std::set<int> used_extruders(const SliceOutputStats::PlateStats& ps)
@@ -65,17 +47,6 @@ std::string fixture(const char* name)
     return std::string(ORCA_TEST_FIXTURE_DIR) + "/filement_count/" + name;
 }
 
-// Does the issues list carry a given code at any level? Used as an
-// anti-false-positive guard: complete, legal height ranges must NOT produce
-// CONFIG_INVALID_LAYER_RANGE (sanitize_layer_config_ranges only warns on
-// missing layer_height or out-of-range filament ids).
-bool has_issue_code(const SliceOutputStats& s, const std::string& code)
-{
-    for (const auto& iss : s.issues)
-        if (iss.code == code)
-            return true;
-    return false;
-}
 } // namespace
 
 // --- Layer 1: extruder-set correctness (historical bug guards). ------------
@@ -84,7 +55,9 @@ TEST_CASE("Distinct filament per plate: each plate uses exactly one extruder", "
 {
     // 4 plates, each a different single filament. Guards [[modifier-extruder-trim-bug]]:
     // a correct run reports one extruder per plate, not a mis-trimmed single color.
-    auto e = run_on(fixture("distinct_per_plate.3mf"), "distinct");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("distinct_per_plate.3mf"),
+                            testutil::tmp_base("filcount_distinct"));
     REQUIRE(e->stats().success);
     REQUIRE(e->stats().plates.size() == 4);
 
@@ -98,7 +71,9 @@ TEST_CASE("Layer-range multicolor: single plate uses two extruders", "[integrati
 {
     // Height-range color change on one plate -> two extruders. Guards
     // [[wipe-tower-layer-config-ranges-bug]] (range-based colors must count).
-    auto e = run_on(fixture("layer_range_multicolor.3mf"), "layerrange");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("layer_range_multicolor.3mf"),
+                            testutil::tmp_base("filcount_layerrange"));
     REQUIRE(e->stats().success);
     REQUIRE(e->stats().plates.size() == 1);
     REQUIRE(used_extruders(e->stats().plates[0]) == std::set<int>{0, 2});
@@ -108,14 +83,16 @@ TEST_CASE("Layer-range multicolor: single plate uses two extruders", "[integrati
     // inside 1..4) — sanitize_layer_config_ranges must stay silent on them.
     // Interior ids only; the boundary id == num_physical lives in
     // layer_range_valid_boundary.3mf (test_slice_e2e Case 31).
-    REQUIRE_FALSE(has_issue_code(e->stats(), "CONFIG_INVALID_LAYER_RANGE"));
+    REQUIRE_FALSE(testutil::has_issue_any(e->stats(), "CONFIG_INVALID_LAYER_RANGE"));
 }
 
 TEST_CASE("Seven filaments / five plates: plate 0 uses three extruders", "[integration][filcount]")
 {
     // Fixture: plate 1 (idx 0) uses three filaments; others single. Guards the
     // multi-extruder counting path on a 5-plate / 7-filament mix.
-    auto e = run_on(fixture("seven_filaments_a.3mf"), "seven_a");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("seven_filaments_a.3mf"),
+                            testutil::tmp_base("filcount_seven_a"));
     REQUIRE(e->stats().success);
     REQUIRE(e->stats().plates.size() >= 1);
     REQUIRE(used_extruders(e->stats().plates[0]) == std::set<int>({0, 2, 4}));
@@ -132,7 +109,9 @@ TEST_CASE("Seven filaments / five plates: plate 0 uses three extruders", "[integ
 // above do not cover. Verified live: both plates slice OK, 2 filaments each.
 TEST_CASE("Dual-plate modifier multicolor: each plate keeps both extruders", "[integration][filcount]")
 {
-    auto e = run_on(fixture("modifier_multicolor_dual_plate.3mf"), "modifier_dual");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("modifier_multicolor_dual_plate.3mf"),
+                            testutil::tmp_base("filcount_modifier_dual"));
     REQUIRE(e->stats().success);
     REQUIRE(e->stats().plates.size() == 2);
 
@@ -156,7 +135,9 @@ TEST_CASE("Dual-plate modifier multicolor: each plate keeps both extruders", "[i
 // crashes instead of failing gracefully. Guards [[mushroom-toolordering-sigsegv]].
 TEST_CASE("Mushroom model with mismatched flush matrix slices without crash", "[integration][filcount][flush]")
 {
-    auto e = run_on(fixture("mushroom_flush_matrix.3mf"), "mushroom");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("mushroom_flush_matrix.3mf"),
+                            testutil::tmp_base("filcount_mushroom"));
     // The historical failure was a hard SIGSEGV (process death) — reaching
     // these assertions at all proves the crash is gone.
     REQUIRE(e->stats().success);

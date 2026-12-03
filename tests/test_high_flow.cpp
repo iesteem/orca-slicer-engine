@@ -27,6 +27,7 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -39,52 +40,46 @@
 #include <boost/filesystem.hpp>
 #include <nlohmann/json.hpp>
 
-#include "libslic3r/Utils.hpp"   // set_data_dir / set_resources_dir
-
 #include "JsonReport.hpp"
 #include "SliceEngine.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
 
-// Read the single plate's G-code out of the packaged .gcode.3mf. libzip is
-// not linked into the test binary; shell out to python3 (available on every
-// host that builds the engine) — or fail the test loudly if either step
-// breaks, which is exactly what we want for a regression guard.
-std::string extract_gcode(const std::string& gcode_3mf_path)
+// List the packaged per-plate G-code entry names (e.g. "Metadata/plate_1.gcode").
+// The scratch file is derived from tmp_base and a per-call sequence so two
+// cases in one process never share it.
+std::vector<std::string> gcode_entries(const std::string& gcode_3mf_path)
 {
-    const std::string tmp = "/tmp/orca_test_hf_extract.gcode";
+    static std::atomic<unsigned> sequence{0};
+    const std::string tmp =
+        testutil::tmp_base("hf_entries") + "_" + std::to_string(sequence.fetch_add(1));
     boost::filesystem::remove(tmp);
     const std::string cmd =
-        "python3 -c \"import zipfile,sys;"
+        "python3 -c \"import zipfile;"
         "z=zipfile.ZipFile('" + gcode_3mf_path + "');"
-        "g=[n for n in z.namelist() if n.endswith('.gcode')];"
-        "sys.exit(1) if not g else open('" + tmp + "','wb').write(z.read(g[0]))\"";
-    const int rc = std::system(cmd.c_str());
-    REQUIRE(rc == 0);
-    std::ifstream f(tmp, std::ios::binary);
+        "open('" + tmp + "','w').write(' '.join(n for n in z.namelist() if n.endswith('.gcode')))\"";
+    REQUIRE(std::system(cmd.c_str()) == 0);
+    std::ifstream f(tmp);
     REQUIRE(f.good());
-    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::vector<std::string> names;
+    std::string              line;
+    while (std::getline(f, line, ' '))
+        if (!line.empty())
+            names.push_back(line);
+    boost::filesystem::remove(tmp);
+    return names;
 }
 
-// Read one text entry (e.g. "Metadata/project_settings.config") from the
-// packaged .gcode.3mf — the second write-back surface, written from m_config
-// during packaging. Same shell-out rationale as extract_gcode.
-std::string extract_3mf_text(const std::string& gcode_3mf_path, const std::string& entry)
+// Read the single plate's G-code out of the packaged .gcode.3mf. Kept local
+// because the shared extractor needs an explicit entry name, while this helper
+// preserves the original "first .gcode entry" contract; the entry extraction
+// itself is delegated to testutil::extract_3mf_entry.
+std::string extract_gcode(const std::string& gcode_3mf_path)
 {
-    const std::string tmp = "/tmp/orca_test_hf_extract_entry.txt";
-    boost::filesystem::remove(tmp);
-    const std::string cmd =
-        "python3 -c \"import zipfile,sys;"
-        "z=zipfile.ZipFile('" + gcode_3mf_path + "');"
-        "sys.exit(1) if '" + entry + "' not in z.namelist() else "
-        "open('" + tmp + "','wb').write(z.read('" + entry + "'))\"";
-    const int rc = std::system(cmd.c_str());
-    REQUIRE(rc == 0);
-    std::ifstream f(tmp, std::ios::binary);
-    REQUIRE(f.good());
-    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const std::vector<std::string> entries = gcode_entries(gcode_3mf_path);
+    REQUIRE_FALSE(entries.empty());
+    return testutil::extract_3mf_entry(gcode_3mf_path, entries.front());
 }
 
 // Slice one CSV field (index-th) out of a "; key = a,b,c" G-code header
@@ -122,8 +117,8 @@ std::string header_csv_field(const std::string &gcode, const std::string &key, s
 // One slot's flow state in the packaged project_settings.config: the
 // declaration (filament_volume_type[slot]) plus the slot's segments of
 // filament_flow_support / filament_max_volumetric_speed, sliced by the
-// packaged filament_flow_step_size layout. Same shell-out rationale as
-// extract_gcode / extract_3mf_text.
+// packaged filament_flow_step_size layout. Shells out to python3 because
+// libzip is not linked into the test binary (same as the shared extractor).
 struct ConfigSlotFlowState
 {
     std::string declared;
@@ -132,7 +127,7 @@ struct ConfigSlotFlowState
 };
 ConfigSlotFlowState read_config_slot_flow_state(const std::string &gcode_3mf_path, size_t slot)
 {
-    const std::string tmp = "/tmp/orca_test_hf_slot_state.txt";
+    const std::string tmp = testutil::tmp_base("hf_slot_state");
     boost::filesystem::remove(tmp);
     const std::string cmd =
         "python3 -c \"import zipfile,json;"
@@ -151,6 +146,8 @@ ConfigSlotFlowState read_config_slot_flow_state(const std::string &gcode_3mf_pat
     std::getline(f, state.declared);
     std::getline(f, state.support_segment);
     std::getline(f, state.fmvs_segment);
+    f.close();
+    boost::filesystem::remove(tmp);
     return state;
 }
 
@@ -194,36 +191,36 @@ std::map<int, double> max_print_speed_per_extruder(const std::string& gcode)
 
 TEST_CASE("High-flow variant reaches G-code feedrates (whitelist fixture)", "[integration][highflow]")
 {
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
+    const std::string base = testutil::tmp_base("hf_whitelist");
+    const std::string out  = base + ".gcode.3mf";
 
-    EngineConfig cfg;
-    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/high_flow_whitelist.3mf";
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = "/tmp/orca_test_hf_whitelist";
+    // Process-unique base: no cross-run leftover can exist. Pre-clean is
+    // defensive — an occupied path would make generate_output_path relocate
+    // the artifact, so extract_gcode() below could read the wrong file.
+    {
+        boost::system::error_code ec;
+        boost::filesystem::remove(out, ec);
+    }
 
-    std::vector<std::string> temp_files;
-    SliceEngine engine(cfg, temp_files);
-    engine.run();
+    EngineRun run;
+    testutil::run_engine_on(run, std::string(ORCA_TEST_FIXTURE_DIR) + "/high_flow_whitelist.3mf", base);
 
     // The project must slice cleanly — this is a success-path test; any
     // regression in substitution/validation shows up as a false failure here
     // rather than silently passing.
-    REQUIRE(engine.stats().success);
-    REQUIRE(engine.exit_code() == 0);
+    REQUIRE(run->stats().success);
+    REQUIRE(run->exit_code() == 0);
 
     // JSON declaration layer (2.2.1): every used slot's filament detail
     // carries the post-apply flow type declaration. All 8 slots are active
     // in this project; details are ordered by slot id (std::map key).
-    const auto& wl_plate = engine.stats().plates.at(0);
+    const auto& wl_plate = run->stats().plates.at(0);
     REQUIRE(wl_plate.filament_details.size() == 8);
     for (const auto& d : wl_plate.filament_details)
         CHECK(d.volume_type == "high_flow");
     // Emission: the field rides inside plates[].filaments[] entries.
     {
-        const auto j = nlohmann::json::parse(build_statistics_json(
-            engine.stats(), "/tmp/orca_test_hf_whitelist.gcode.3mf"));
+        const auto j = nlohmann::json::parse(build_statistics_json(run->stats(), out));
         for (const auto& fj : j["plates"].at(0)["filaments"])
         {
             INFO("filaments entry " << fj.dump());
@@ -231,7 +228,7 @@ TEST_CASE("High-flow variant reaches G-code feedrates (whitelist fixture)", "[in
         }
     }
 
-    const std::string gcode = extract_gcode("/tmp/orca_test_hf_whitelist.gcode.3mf");
+    const std::string gcode = extract_gcode(out);
 
     // Config dump must carry the flow-variant model through (guards against
     // an engine build linked against a pre-high-flow libslic3r).
@@ -264,8 +261,7 @@ TEST_CASE("High-flow variant reaches G-code feedrates (whitelist fixture)", "[in
     REQUIRE(mx.at(5) > 540.0);
 
     boost::system::error_code ec;
-    boost::filesystem::remove("/tmp/orca_test_hf_whitelist.gcode.3mf", ec);
-    boost::filesystem::remove("/tmp/orca_test_hf_extract.gcode", ec);
+    boost::filesystem::remove(out, ec);
 }
 
 TEST_CASE("Auto-brim header echo preserves project value; motion stays algorithm-only", "[integration][brim]")
@@ -283,25 +279,24 @@ TEST_CASE("Auto-brim header echo preserves project value; motion stays algorithm
     //     slicing copy (prepare_merged_config_for_plate), so TYPE:Brim must
     //     stay ABSENT on this fixture — a fallback brim here would be a
     //     desktop-parity regression.
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
+    const std::string base = testutil::tmp_base("brim_echo");
+    const std::string out  = base + ".gcode.3mf";
 
-    EngineConfig cfg;
-    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/high_flow_whitelist.3mf";
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = "/tmp/orca_test_brim_echo";
+    // Pre-clean: same occupied-path guard as the whitelist case.
+    {
+        boost::system::error_code ec;
+        boost::filesystem::remove(out, ec);
+    }
 
-    std::vector<std::string> temp_files;
-    SliceEngine engine(cfg, temp_files);
-    engine.run();
+    EngineRun run;
+    testutil::run_engine_on(run, std::string(ORCA_TEST_FIXTURE_DIR) + "/high_flow_whitelist.3mf", base);
 
     // Success-path test: any substitution/validation regression shows up as a
     // false failure here rather than silently passing.
-    REQUIRE(engine.stats().success);
-    REQUIRE(engine.exit_code() == 0);
+    REQUIRE(run->stats().success);
+    REQUIRE(run->exit_code() == 0);
 
-    const std::string gcode = extract_gcode("/tmp/orca_test_brim_echo.gcode.3mf");
+    const std::string gcode = extract_gcode(out);
 
     REQUIRE(gcode.find("; brim_type = auto_brim") != std::string::npos);
     REQUIRE(gcode.find("; brim_width = 5\n") != std::string::npos);
@@ -314,13 +309,11 @@ TEST_CASE("Auto-brim header echo preserves project value; motion stays algorithm
     // longer zeroes — it must carry the project value too. A packaging-side
     // regression (config source swap, re-zero before store) turns this red.
     const std::string settings =
-        extract_3mf_text("/tmp/orca_test_brim_echo.gcode.3mf", "Metadata/project_settings.config");
+        testutil::extract_3mf_entry(out, "Metadata/project_settings.config");
     REQUIRE(settings.find("\"brim_width\": \"5\"") != std::string::npos);
 
     boost::system::error_code ec;
-    boost::filesystem::remove("/tmp/orca_test_brim_echo.gcode.3mf", ec);
-    boost::filesystem::remove("/tmp/orca_test_hf_extract.gcode", ec);
-    boost::filesystem::remove("/tmp/orca_test_hf_extract_entry.txt", ec);
+    boost::filesystem::remove(out, ec);
 }
 
 TEST_CASE("Nozzle volume type survives printer preset substitution", "[integration][highflow]")
@@ -336,34 +329,25 @@ TEST_CASE("Nozzle volume type survives printer preset substitution", "[integrati
     // Post-fix contract: header echo carries the user's per-slot values.
     // Fixture slot 0 = high_flow, slots 1-3 = standard — pins both
     // preservation and no cross-slot contamination.
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
+    const std::string base = testutil::tmp_base("nvt_echo");
+    const std::string out  = base + ".gcode.3mf";
 
-    EngineConfig cfg;
-    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/high_flow_whitelist.3mf";
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = "/tmp/orca_test_nvt_echo";
+    // Pre-run cleanup: the base is process-unique, so a cross-run leftover
+    // cannot exist; remove up front only so an in-process re-execution judges
+    // its own output. An occupied path would make generate_output_path
+    // relocate the artifact to a timestamped name (collision protection).
+    boost::system::error_code ec;
+    boost::filesystem::remove(out, ec);
 
-    std::vector<std::string> temp_files;
-    SliceEngine engine(cfg, temp_files);
-
-    // Pre-run cleanup: a previously FAILED run aborts before its own cleanup
-    // and leaves a stale .gcode.3mf behind; generate_output_path then
-    // relocates every retry's artifact to a timestamped path (multi-process
-    // collision protection), so the test would re-read the stale gcode and
-    // fail forever. Remove it up front so each run judges only its own
-    // output.
-    boost::filesystem::remove("/tmp/orca_test_nvt_echo.gcode.3mf");
-
-    engine.run();
+    EngineRun run;
+    testutil::run_engine_on(run, std::string(ORCA_TEST_FIXTURE_DIR) + "/high_flow_whitelist.3mf", base);
 
     // Success-path test: any substitution/validation regression shows up as a
     // false failure here rather than silently passing.
-    REQUIRE(engine.stats().success);
-    REQUIRE(engine.exit_code() == 0);
+    REQUIRE(run->stats().success);
+    REQUIRE(run->exit_code() == 0);
 
-    const std::string gcode = extract_gcode("/tmp/orca_test_nvt_echo.gcode.3mf");
+    const std::string gcode = extract_gcode(out);
 
     REQUIRE(gcode.find("; nozzle_volume_type = high_flow,standard,standard,standard\n") != std::string::npos);
 
@@ -371,9 +355,7 @@ TEST_CASE("Nozzle volume type survives printer preset substitution", "[integrati
     // must stay intact alongside the preserved nozzle hardware state.
     REQUIRE(gcode.find("; filament_volume_type = high_flow") != std::string::npos);
 
-    boost::system::error_code ec;
-    boost::filesystem::remove("/tmp/orca_test_nvt_echo.gcode.3mf", ec);
-    boost::filesystem::remove("/tmp/orca_test_hf_extract.gcode", ec);
+    boost::filesystem::remove(out, ec);
 }
 
 TEST_CASE("Single-tier official preset silently collapses project high_flow tier (tier-collapse fixture)",
@@ -400,38 +382,31 @@ TEST_CASE("Single-tier official preset silently collapses project high_flow tier
     // product later decides to surface the tier loss (P-15 lineage), the
     // no-FLOW-issue CHECK below fails on purpose — update it together with
     // that decision.
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
+    const std::string base = testutil::tmp_base("hf_trap");
+    const std::string out  = base + ".gcode.3mf";
 
-    EngineConfig cfg;
-    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/high_flow_tier_collapse.3mf";
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = "/tmp/orca_test_hf_trap";
-
-    std::vector<std::string> temp_files;
-    SliceEngine engine(cfg, temp_files);
-
-    // Pre-run cleanup: stale-artifact relocation trap (see the nvt test
+    // Pre-run cleanup: occupied-path relocation guard (see the nvt test
     // above for the mechanism).
-    boost::filesystem::remove("/tmp/orca_test_hf_trap.gcode.3mf");
+    boost::system::error_code ec;
+    boost::filesystem::remove(out, ec);
 
-    engine.run();
+    EngineRun run;
+    testutil::run_engine_on(run, std::string(ORCA_TEST_FIXTURE_DIR) + "/high_flow_tier_collapse.3mf", base);
 
-    REQUIRE(engine.stats().success);
-    REQUIRE(engine.exit_code() == 0);
+    REQUIRE(run->stats().success);
+    REQUIRE(run->exit_code() == 0);
 
     // The pinned collapse only happens through preset substitution — without
     // it the fixture would slice on its own two-tier values and the test
     // would be vacuous.
     bool any_filament_substituted = false;
-    for (const auto &iss : engine.stats().issues)
+    for (const auto &iss : run->stats().issues)
         if (iss.code == "FILAMENT_SUBSTITUTED" || iss.code == "FILAMENT_ROLLED_BACK")
             any_filament_substituted = true;
     REQUIRE(any_filament_substituted);
 
     // Packaged project_settings.config — declaration vs segment storage.
-    const ConfigSlotFlowState cfg_state = read_config_slot_flow_state("/tmp/orca_test_hf_trap.gcode.3mf", 1);
+    const ConfigSlotFlowState cfg_state = read_config_slot_flow_state(out, 1);
     // Declaration layer: still high_flow — pure pass-through, untouched.
     CHECK(cfg_state.declared == "high_flow");
     // Segment storage: the official single-tier preset collapsed the
@@ -444,7 +419,7 @@ TEST_CASE("Single-tier official preset silently collapses project high_flow tier
     // standard tier despite the high_flow declaration, while slot 2
     // (official two-tier SnapSpeed preset, same declaration) resolves its
     // high tier — the contrast that makes the fallback visible.
-    const std::string gcode = extract_gcode("/tmp/orca_test_hf_trap.gcode.3mf");
+    const std::string gcode = extract_gcode(out);
     CHECK(header_csv_field(gcode, "filament_volume_type", 1) == "high_flow");
     CHECK(header_csv_field(gcode, "filament_max_volumetric_speed", 1) == "12");
     CHECK(header_csv_field(gcode, "filament_max_volumetric_speed", 2) == "40");
@@ -454,20 +429,17 @@ TEST_CASE("Single-tier official preset silently collapses project high_flow tier
     // declaration that drove slicing, never proof the high tier took effect
     // (contract: docs/requirements/json-output.md 2.2.1 row).
     {
-        const auto& tc_plate = engine.stats().plates.at(0);
+        const auto& tc_plate = run->stats().plates.at(0);
         REQUIRE(tc_plate.filament_details.size() == 8);
         CHECK(tc_plate.filament_details.at(1).volume_type == "high_flow");
     }
 
     // Silence pin: the tier loss rides the generic FILAMENT_SUBSTITUTED
     // message; no flow-specific issue code exists today.
-    for (const auto &iss : engine.stats().issues)
+    for (const auto &iss : run->stats().issues)
         CHECK(iss.code.find("FLOW") == std::string::npos);
 
-    boost::system::error_code ec;
-    boost::filesystem::remove("/tmp/orca_test_hf_trap.gcode.3mf", ec);
-    boost::filesystem::remove("/tmp/orca_test_hf_extract.gcode", ec);
-    boost::filesystem::remove("/tmp/orca_test_hf_slot_state.txt", ec);
+    boost::filesystem::remove(out, ec);
 }
 
 TEST_CASE("filaments[].volume_type collapses to standard when project declares no flow type",
@@ -478,41 +450,32 @@ TEST_CASE("filaments[].volume_type collapses to standard when project declares n
     // must render "standard" for the used slot. Pins the missing/empty →
     // standard contract the App one-key print flow relies on (the App-side
     // fallback and the engine-side collapse must agree on one value domain).
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
+    const std::string base = testutil::tmp_base("hf_std");
+    const std::string out  = base + ".gcode.3mf";
 
-    EngineConfig cfg;
-    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/geom_above_bed_ok.3mf";
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = "/tmp/orca_test_hf_std";
-
-    std::vector<std::string> temp_files;
-    SliceEngine engine(cfg, temp_files);
-
-    // Stale-artifact relocation trap — same pre-run cleanup as the cases
+    // Occupied-path relocation guard — same pre-run cleanup as the cases
     // above (an existing file at the output path silently relocates output).
     boost::system::error_code ec;
-    boost::filesystem::remove("/tmp/orca_test_hf_std.gcode.3mf", ec);
+    boost::filesystem::remove(out, ec);
 
-    engine.run();
+    EngineRun run;
+    testutil::run_engine_on(run, std::string(ORCA_TEST_FIXTURE_DIR) + "/geom_above_bed_ok.3mf", base);
 
-    REQUIRE(engine.stats().success);
-    REQUIRE(engine.exit_code() == 0);
+    REQUIRE(run->stats().success);
+    REQUIRE(run->exit_code() == 0);
 
-    const auto& plate = engine.stats().plates.at(0);
+    const auto& plate = run->stats().plates.at(0);
     REQUIRE(plate.filament_details.size() == 1);
     CHECK(plate.filament_details.at(0).volume_type == "standard");
 
     // Emission: parsed report carries the field inside plates[].filaments[]
     // with the collapsed default.
     {
-        const auto j = nlohmann::json::parse(
-            build_statistics_json(engine.stats(), "/tmp/orca_test_hf_std.gcode.3mf"));
+        const auto j = nlohmann::json::parse(build_statistics_json(run->stats(), out));
         CHECK(j["plates"].at(0)["filaments"].at(0)["volume_type"] == "standard");
     }
 
-    boost::filesystem::remove("/tmp/orca_test_hf_std.gcode.3mf", ec);
+    boost::filesystem::remove(out, ec);
 }
 
 TEST_CASE("Wipe tower rotation angle survives process preset substitution", "[integration][highflow]")
@@ -530,29 +493,22 @@ TEST_CASE("Wipe tower rotation angle survives process preset substitution", "[in
     // baseline with rotation=270 + dithering_local_z_mode=1 grafted into
     // project_settings.config — it has no tower geometry, so the rotation
     // is write-back fidelity, exactly like nozzle_volume_type here.
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
+    const std::string base = testutil::tmp_base("wt_rot_echo");
+    const std::string out  = base + ".gcode.3mf";
 
-    EngineConfig cfg;
-    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/u1_preset_test_wipe_tower_rot.3mf";
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = "/tmp/orca_test_wt_rot_echo";
+    // Pre-run cleanup: same occupied-path guard as the nvt case — a leftover
+    // at the exact path would relocate this run's output and the assertions
+    // below would read the wrong file.
+    boost::system::error_code ec;
+    boost::filesystem::remove(out, ec);
 
-    std::vector<std::string> temp_files;
-    SliceEngine engine(cfg, temp_files);
+    EngineRun run;
+    testutil::run_engine_on(run, std::string(ORCA_TEST_FIXTURE_DIR) + "/u1_preset_test_wipe_tower_rot.3mf", base);
 
-    // Pre-run cleanup: same stale-artifact hazard as the nvt case — a
-    // previous failed run's leftover would relocate this run's output and
-    // the assertions below would read the stale file forever.
-    boost::filesystem::remove("/tmp/orca_test_wt_rot_echo.gcode.3mf");
+    REQUIRE(run->stats().success);
+    REQUIRE(run->exit_code() == 0);
 
-    engine.run();
-
-    REQUIRE(engine.stats().success);
-    REQUIRE(engine.exit_code() == 0);
-
-    const std::string gcode = extract_gcode("/tmp/orca_test_wt_rot_echo.gcode.3mf");
+    const std::string gcode = extract_gcode(out);
     // Prefix match covers both echo formats ("270" / "270.000").
     REQUIRE(gcode.find("wipe_tower_rotation_angle = 270") != std::string::npos);
     // The coBool sibling from the same candidate table survives too.
@@ -561,14 +517,11 @@ TEST_CASE("Wipe tower rotation angle survives process preset substitution", "[in
     // Write-back surface 2: the packaged project_settings.config is written
     // from m_config post-substitution — the preserved value must round-trip.
     const std::string settings =
-        extract_3mf_text("/tmp/orca_test_wt_rot_echo.gcode.3mf", "Metadata/project_settings.config");
+        testutil::extract_3mf_entry(out, "Metadata/project_settings.config");
     REQUIRE(settings.find("\"wipe_tower_rotation_angle\": \"270\"") != std::string::npos);
     REQUIRE(settings.find("\"dithering_local_z_mode\": \"1\"") != std::string::npos);
 
-    boost::system::error_code ec;
-    boost::filesystem::remove("/tmp/orca_test_wt_rot_echo.gcode.3mf", ec);
-    boost::filesystem::remove("/tmp/orca_test_hf_extract.gcode", ec);
-    boost::filesystem::remove("/tmp/orca_test_hf_extract_entry.txt", ec);
+    boost::filesystem::remove(out, ec);
 }
 
 TEST_CASE("Output path relocation is surfaced, not silent", "[integration][slice]")
@@ -581,57 +534,41 @@ TEST_CASE("Output path relocation is surfaced, not silent", "[integration][slice
     // 2026-09-20): when relocation happens the engine emits a task-level
     // OUTPUT_PATH_RELOCATED warning, and stats().output_path() (JSON:
     // print_info_total.output_file) reports where the artifact really went.
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
+    const std::string base = testutil::tmp_base("relocate");
+    const std::string contract_path = base + ".gcode.3mf";
 
-    const std::string contract_path = "/tmp/orca_test_relocate.gcode.3mf";
-
-    EngineConfig cfg;
-    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/u1_preset_test.3mf";
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = "/tmp/orca_test_relocate";
-
-    // Also clears any timestamped leftovers from earlier runs of this test.
-    boost::filesystem::remove(contract_path);
-    for (boost::filesystem::directory_iterator it("/tmp"), end; it != end; ++it)
-    {
-        if (it->path().filename().string().rfind("orca_test_relocate.gcode_", 0) == 0)
-            boost::filesystem::remove(it->path());
-    }
-
-    // Occupy the contract path with a stale leftover, as a previously failed
-    // (or interrupted) task would.
+    // Occupy the contract path to simulate a caller-provided/occupied target.
+    // The unique run tag means no other process can create a leftover here,
+    // so the test creates the collision itself.
     {
         std::ofstream f(contract_path, std::ios::binary);
         f << "STALE";
     }
 
-    std::vector<std::string> temp_files;
-    SliceEngine engine(cfg, temp_files);
-    engine.run();
+    EngineRun run;
+    testutil::run_engine_on(run, std::string(ORCA_TEST_FIXTURE_DIR) + "/u1_preset_test.3mf", base);
 
     // The slice itself must succeed; relocation is not a failure.
-    REQUIRE(engine.stats().success);
-    REQUIRE(engine.exit_code() == 0);
+    REQUIRE(run->stats().success);
+    REQUIRE(run->exit_code() == 0);
 
     // Relocation happened: artifact exists at the reported path, which is
     // NOT the requested one; the stale bytes stay untouched at the contract
     // path (behavior unchanged by design).
-    REQUIRE(engine.output_path() != contract_path);
-    REQUIRE(boost::filesystem::exists(engine.output_path()));
+    REQUIRE(run->output_path() != contract_path);
+    REQUIRE(boost::filesystem::exists(run->output_path()));
     REQUIRE(boost::filesystem::exists(contract_path));
 
     // The relocation must be visible in the issue list, not just in the log.
     bool warned = false;
-    for (const auto& iss : engine.stats().issues)
+    for (const auto& iss : run->stats().issues)
         if (iss.code == "OUTPUT_PATH_RELOCATED" && iss.plate_id == -1)
             warned = true;
     REQUIRE(warned);
 
     boost::system::error_code ec;
     boost::filesystem::remove(contract_path, ec);
-    boost::filesystem::remove(engine.output_path(), ec);
+    boost::filesystem::remove(run->output_path(), ec);
 }
 
 // ============================================================================
@@ -659,27 +596,6 @@ static std::map<int, int> spiral_full_circles_per_tool(const std::string& gcode)
     return counts;
 }
 
-// List the packaged per-plate G-code entry names (e.g. "Metadata/plate_1.gcode").
-static std::vector<std::string> gcode_entries(const std::string& gcode_3mf_path)
-{
-    const std::string tmp = "/tmp/orca_test_zhop_entries.txt";
-    boost::filesystem::remove(tmp);
-    const std::string cmd =
-        "python3 -c \"import zipfile;"
-        "z=zipfile.ZipFile('" + gcode_3mf_path + "');"
-        "open('" + tmp + "','w').write(' '.join(n for n in z.namelist() if n.endswith('.gcode')))\"";
-    REQUIRE(std::system(cmd.c_str()) == 0);
-    std::ifstream f(tmp);
-    REQUIRE(f.good());
-    std::vector<std::string> names;
-    std::string              line;
-    while (std::getline(f, line, ' '))
-        if (!line.empty())
-            names.push_back(line);
-    boost::filesystem::remove(tmp);
-    return names;
-}
-
 // Assert no G2/G3 arc moves on any plate of the packaged output, with
 // per-tool spiral attribution in the failure message. Shared regression
 // guard for the P-35 field fixture (correct composed data) and the S2
@@ -688,7 +604,7 @@ static void require_zero_arcs_all_plates(const std::string& gcode_3mf_path)
 {
     for (const auto& entry : gcode_entries(gcode_3mf_path))
     {
-        const std::string g = extract_3mf_text(gcode_3mf_path, entry);
+        const std::string g = testutil::extract_3mf_entry(gcode_3mf_path, entry);
         int arcs = 0;
         std::istringstream iss(g);
         std::string line;
@@ -728,35 +644,26 @@ TEST_CASE("P-35: filament z_hop override reaches runtime, no spiral arcs (2033 f
     // output at the failure site), zero arcs, and the near-boundary warning
     // must not fire because no slot's effective lift type stays
     // spiral-active.
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    const std::string out3mf = "/tmp/orca_test_zhop_repro.gcode.3mf";
+    const std::string base   = testutil::tmp_base("zhop_repro");
+    const std::string out3mf = base + ".gcode.3mf";
     {   // Pre-clean: an occupied output path silently relocates (P-17 trap).
         boost::system::error_code ec;
         boost::filesystem::remove(out3mf, ec);
     }
 
-    EngineConfig cfg;
-    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/u1_spiral_zhop_repro.3mf";
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = "/tmp/orca_test_zhop_repro";
-
-    std::vector<std::string> temp_files;
-    SliceEngine engine(cfg, temp_files);
-    engine.run();
+    EngineRun run;
+    testutil::run_engine_on(run, std::string(ORCA_TEST_FIXTURE_DIR) + "/u1_spiral_zhop_repro.3mf", base);
 
     // Success-path test: substitution/validation regressions surface as
     // false failures here rather than silently passing.
-    REQUIRE(engine.stats().success);
-    REQUIRE(engine.exit_code() == 0);
+    REQUIRE(run->stats().success);
+    REQUIRE(run->exit_code() == 0);
 
     // Effective-value warning gate: the machine base is Auto Lift x4, but
     // after the override every slot's effective lift is Slope. A
     // SPIRAL_LIFT_NEAR_BOUNDARY warning here would be the false positive
     // the P-35 check_spiral_lift_near_boundary fix removes.
-    for (const auto& iss : engine.stats().issues)
+    for (const auto& iss : run->stats().issues)
     {
         INFO("issue " << iss.code << " plate " << iss.plate_id);
         REQUIRE(iss.code != "SPIRAL_LIFT_NEAR_BOUNDARY");
@@ -771,7 +678,7 @@ TEST_CASE("P-35: filament z_hop override reaches runtime, no spiral arcs (2033 f
     // pipeline. NOTE (P-35 trap): the echo comes from the PRE-override
     // full_print_config snapshot — it proves transport, not runtime; the
     // arc assertions above pin the runtime side.
-    const std::string g1 = extract_3mf_text(out3mf, "Metadata/plate_1.gcode");
+    const std::string g1 = testutil::extract_3mf_entry(out3mf, "Metadata/plate_1.gcode");
     REQUIRE(g1.find("; filament_z_hop_types = Slope Lift,Slope Lift,Slope Lift,Slope Lift")
             != std::string::npos);
     REQUIRE(g1.find("; filament_flow_step_size = 2,2,2,2") != std::string::npos);
@@ -796,30 +703,21 @@ TEST_CASE("S2: official flow-variant segment replaces nil project data", "[integ
     // Post-S2 the official SnapSpeed segment [Slope Lift, Slope Lift] is
     // rewritten per slot before the flat copy loop: zero arcs, echo
     // collapses to Slope x4, no near-boundary false warning.
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    const std::string out3mf = "/tmp/orca_test_zhop_nil.gcode.3mf";
+    const std::string base   = testutil::tmp_base("zhop_nil");
+    const std::string out3mf = base + ".gcode.3mf";
     {   // Pre-clean: an occupied output path silently relocates (P-17 trap).
         boost::system::error_code ec;
         boost::filesystem::remove(out3mf, ec);
     }
 
-    EngineConfig cfg;
-    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/u1_spiral_zhop_nil.3mf";
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = "/tmp/orca_test_zhop_nil";
+    EngineRun run;
+    testutil::run_engine_on(run, std::string(ORCA_TEST_FIXTURE_DIR) + "/u1_spiral_zhop_nil.3mf", base);
 
-    std::vector<std::string> temp_files;
-    SliceEngine engine(cfg, temp_files);
-    engine.run();
-
-    REQUIRE(engine.stats().success);
-    REQUIRE(engine.exit_code() == 0);
+    REQUIRE(run->stats().success);
+    REQUIRE(run->exit_code() == 0);
 
     // Effective lift is Slope on every slot after the official rewrite.
-    for (const auto& iss : engine.stats().issues)
+    for (const auto& iss : run->stats().issues)
     {
         INFO("issue " << iss.code << " plate " << iss.plate_id);
         REQUIRE(iss.code != "SPIRAL_LIFT_NEAR_BOUNDARY");
@@ -831,7 +729,7 @@ TEST_CASE("S2: official flow-variant segment replaces nil project data", "[integ
 
     // The composed filament key now carries the OFFICIAL preset segment
     // (was nil passthrough pre-S2 — echo said "nil,nil,nil,nil").
-    const std::string g1 = extract_3mf_text(out3mf, "Metadata/plate_1.gcode");
+    const std::string g1 = testutil::extract_3mf_entry(out3mf, "Metadata/plate_1.gcode");
     REQUIRE(g1.find("; filament_z_hop_types = Slope Lift,Slope Lift,Slope Lift,Slope Lift")
             != std::string::npos);
     REQUIRE(g1.find("; filament_flow_step_size = 2,2,2,2") != std::string::npos);

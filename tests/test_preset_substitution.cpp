@@ -42,6 +42,7 @@
 #include "libslic3r/Utils.hpp"        // set_data_dir / set_resources_dir
 
 #include "SliceEngine.hpp"
+#include "TestHelpers.hpp"
 
 using Slic3r::Preset;
 using Slic3r::PresetBundle;
@@ -614,7 +615,7 @@ TEST_CASE("Hollow embedded process preset rejected, project slices clean (train 
     EngineConfig cfg;
     cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/hollow_embedded_preset_train_city.3mf";
     cfg.temp_dir = "/tmp";
-    cfg.output_base = "/tmp/orca_test_ps_traincity";
+    cfg.output_base = testutil::tmp_base("ps_traincity");
 
     std::vector<std::string> temp_files;
     SliceEngine engine(cfg, temp_files);
@@ -645,7 +646,7 @@ TEST_CASE("run_preset_substitution_only fails cleanly without system presets (P-
     // "cannot apply official presets" message from the check that used to
     // live inside apply_preset_substitution; the message is now unified to
     // the run()-level "cannot slice" wording.
-    const std::string empty_res = "/tmp/orca_preset_p09_empty_res";
+    const std::string empty_res = testutil::tmp_base("preset_p09_empty_res");
     boost::system::error_code ec;
     boost::filesystem::create_directories(empty_res, ec); // stays empty: no vendor JSONs
 

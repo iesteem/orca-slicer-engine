@@ -29,6 +29,8 @@
 #include <boost/filesystem.hpp>
 #include <nlohmann/json.hpp>
 
+#include "TestHelpers.hpp"
+
 namespace {
 
 struct CliResult
@@ -39,17 +41,27 @@ struct CliResult
     std::string out;   // combined stdout+stderr
 };
 
+// Per-process capture file for run_cli(). Function-local static: run_cli()
+// writes it and every test's cleanup rm() must reference the SAME string; a
+// fixed literal collided across concurrent test processes (parallel-session
+// false red, smell D6).
+const std::string& cli_capture_path()
+{
+    static const std::string path = testutil::tmp_base("cli_capture");
+    return path;
+}
+
 CliResult run_cli(const std::string& args)
 {
     CliResult r;
-    const std::string cmd = std::string("\"" ORCA_ENGINE_EXE "\" ") + args + " > /tmp/orca_cli_capture.txt 2>&1";
+    const std::string cmd = std::string("\"" ORCA_ENGINE_EXE "\" ") + args + " > " + cli_capture_path() + " 2>&1";
     r.status = std::system(cmd.c_str());
     if (WIFEXITED(r.status))
     {
         r.exited = true;
         r.exit_code = WEXITSTATUS(r.status);
     }
-    std::ifstream f("/tmp/orca_cli_capture.txt");
+    std::ifstream f(cli_capture_path());
     r.out = std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     return r;
 }
@@ -78,18 +90,19 @@ std::string read_file(const std::string& p)
 TEST_CASE("CLI: backslash log path survives params JSON (escaping)", "[integration][cli][escaping]")
 {
     // Literal backslash in the file name — legal on Linux, fatal to JSON.
+    const std::string base = testutil::tmp_base("cli_esc");
     CliResult r = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" ORCA_TEST_RESOURCES_ROOT
-                          + "\" -o /tmp/orca_cli_esc --log '/tmp/orca_cli_esc\\o1'");
+                          + "\" -o " + base + " --log '" + base + "\\o1'");
 
     INFO(r.out);
     REQUIRE(r.exited);
     REQUIRE(r.out.find("Failed to parse params JSON") == std::string::npos);
     REQUIRE(r.exit_code == 0);
 
-    rm("/tmp/orca_cli_esc.gcode.3mf");
-    rm("/tmp/orca_cli_esc.json");
-    rm("/tmp/orca_cli_esc.log");
-    rm("/tmp/orca_cli_esc\\o1.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
+    rm(base + "\\o1.log");
 }
 
 // ============================================================================
@@ -104,7 +117,7 @@ TEST_CASE("CLI: overflowing path lengths keep params JSON well-formed", "[integr
 {
     // ~2400 chars of <255-char components: valid shape, but log+json
     // derivations far exceed the 2048-byte params buffer.
-    std::string long_path = "/tmp/orca_cli_long/";
+    std::string long_path = testutil::tmp_base("cli_long") + "/";
     for (int i = 0; i < 14; ++i)
         long_path += std::string(180, 'a') + "/";
     long_path += "out";
@@ -125,8 +138,9 @@ TEST_CASE("CLI: overflowing path lengths keep params JSON well-formed", "[integr
 
 TEST_CASE("CLI: non-numeric timeout rejected", "[integration][cli][validation]")
 {
+    const std::string base = testutil::tmp_base("cli_v_timeout_nan");
     CliResult r = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" ORCA_TEST_RESOURCES_ROOT
-                          + "\" -o /tmp/orca_cli_v -t 10x");
+                          + "\" -o " + base + " -t 10x");
     INFO(r.out);
     REQUIRE(r.exited);
     REQUIRE(r.exit_code == 1);
@@ -135,8 +149,9 @@ TEST_CASE("CLI: non-numeric timeout rejected", "[integration][cli][validation]")
 
 TEST_CASE("CLI: negative timeout rejected", "[integration][cli][validation]")
 {
+    const std::string base = testutil::tmp_base("cli_v_timeout_neg");
     CliResult r = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" ORCA_TEST_RESOURCES_ROOT
-                          + "\" -o /tmp/orca_cli_v -t -5");
+                          + "\" -o " + base + " -t -5");
     INFO(r.out);
     REQUIRE(r.exited);
     REQUIRE(r.exit_code == 1);
@@ -145,8 +160,9 @@ TEST_CASE("CLI: negative timeout rejected", "[integration][cli][validation]")
 
 TEST_CASE("CLI: negative max-size rejected", "[integration][cli][validation]")
 {
+    const std::string base = testutil::tmp_base("cli_v_maxsize_neg");
     CliResult r = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" ORCA_TEST_RESOURCES_ROOT
-                          + "\" -o /tmp/orca_cli_v --max-size -3");
+                          + "\" -o " + base + " --max-size -3");
     INFO(r.out);
     REQUIRE(r.exited);
     REQUIRE(r.exit_code == 1);
@@ -179,21 +195,23 @@ TEST_CASE("CLI: value-taking option ending command line bare is rejected", "[int
     const char* flag = GENERATE("-t", "--timeout", "--max-size", "--cancel-file",
                                 "-o", "--output", "-f", "--format", "-r", "--resources");
 
-    // Pre-clean: a stale artifact from an unrelated run must not turn the
-    // no-product assertion below into a false failure (test-artifact-stale-trap).
-    rm("/tmp/orca_cli_v.gcode.3mf");
+    // Pre-clean: GENERATE re-runs this body with the same process-unique base,
+    // so a prior iteration's artifact must not turn the no-product assertion
+    // below into a false failure (test-artifact-stale-trap).
+    const std::string base = testutil::tmp_base("cli_v_bare");
+    rm(base + ".gcode.3mf");
 
     // Full valid context with the bare flag last — the exact caller bug shape.
     CliResult r = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" ORCA_TEST_RESOURCES_ROOT
-                          + "\" -o /tmp/orca_cli_v " + flag);
+                          + "\" -o " + base + " " + flag);
     INFO(r.out);
     REQUIRE(r.exited);
     REQUIRE(r.exit_code == 1);
     REQUIRE(r.out.find(std::string("option ") + flag + " requires a value") != std::string::npos);
     // The rejection must happen at parse time — never a silent default slice.
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_cli_v.gcode.3mf"));
+    REQUIRE_FALSE(boost::filesystem::exists(base + ".gcode.3mf"));
 
-    rm("/tmp/orca_cli_capture.txt");
+    rm(cli_capture_path());
 }
 
 TEST_CASE("CLI: bare --log keeps optional-value semantics and proceeds", "[integration][cli][validation]")
@@ -208,7 +226,7 @@ TEST_CASE("CLI: bare --log keeps optional-value semantics and proceeds", "[integ
     REQUIRE(r.out.find("requires a value") == std::string::npos);
     REQUIRE(r.out.find("input file required") != std::string::npos);
 
-    rm("/tmp/orca_cli_capture.txt");
+    rm(cli_capture_path());
 }
 
 // ============================================================================
@@ -224,19 +242,20 @@ TEST_CASE("CLI: bare --log keeps optional-value semantics and proceeds", "[integ
 
 TEST_CASE("CLI: removed -p/--plate rejected with exit 1", "[integration][cli][deprecated]")
 {
-    rm("/tmp/orca_cli_rm.gcode.3mf");  // pre-clean: stale leftovers must not satisfy assertions
+    const std::string base = testutil::tmp_base("cli_rm");
+    rm(base + ".gcode.3mf");  // pre-clean: stale leftovers must not satisfy assertions
     CliResult r = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" ORCA_TEST_RESOURCES_ROOT
-                          + "\" -o /tmp/orca_cli_rm -p 2");
+                          + "\" -o " + base + " -p 2");
     INFO(r.out);
     REQUIRE(r.exited);
     REQUIRE(r.exit_code == 1);
     REQUIRE(r.out.find("removed") != std::string::npos);
     REQUIRE(r.out.find("all plates") != std::string::npos);
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_cli_rm.gcode.3mf"));
+    REQUIRE_FALSE(boost::filesystem::exists(base + ".gcode.3mf"));
 
-    rm("/tmp/orca_cli_rm.json");
-    rm("/tmp/orca_cli_rm.log");
-    rm("/tmp/orca_cli_capture.txt");
+    rm(base + ".json");
+    rm(base + ".log");
+    rm(cli_capture_path());
 }
 
 // ============================================================================
@@ -251,17 +270,18 @@ TEST_CASE("CLI: removed -p/--plate rejected with exit 1", "[integration][cli][de
 
 TEST_CASE("CLI: unknown option rejected with exit 1 (no silent ignore)", "[integration][cli]")
 {
+    const std::string base = testutil::tmp_base("cli_dep");
     CliResult r = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" ORCA_TEST_RESOURCES_ROOT
-                          + "\" -o /tmp/orca_cli_dep --skip-preset-substitution");
+                          + "\" -o " + base + " --skip-preset-substitution");
     INFO(r.out);
     REQUIRE(r.exited);
     REQUIRE(r.exit_code == 1);
     REQUIRE(r.out.find("unknown option") != std::string::npos);
     REQUIRE(r.out.find("--skip-preset-substitution") != std::string::npos);
     // Rejected at parse time, before any slicing or output
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_cli_dep.gcode.3mf"));
+    REQUIRE_FALSE(boost::filesystem::exists(base + ".gcode.3mf"));
 
-    rm("/tmp/orca_cli_capture.txt");
+    rm(cli_capture_path());
 }
 
 // ============================================================================
@@ -290,7 +310,7 @@ TEST_CASE("CLI: unknown option rejected with exit 1 (no silent ignore)", "[integ
 // ============================================================================
 TEST_CASE("CLI: unwritable output dir exits 5, not abort 134", "[integration][cli][export-error]")
 {
-    const std::string blocker = "/tmp/orca_cli_blockdir"; // regular FILE, not a dir
+    const std::string blocker = testutil::tmp_base("cli_blockdir"); // regular FILE, not a dir
     rm(blocker);
     rm(blocker + "/out.gcode.3mf");
     rm(blocker + "/out.json");
@@ -310,34 +330,35 @@ TEST_CASE("CLI: unwritable output dir exits 5, not abort 134", "[integration][cl
     REQUIRE(r.out.find("log file not writable") != std::string::npos);
 
     rm(blocker);
-    rm("/tmp/orca_cli_capture.txt");
+    rm(cli_capture_path());
 }
 
 TEST_CASE("CLI: --keep-failed-gcode3mf keeps rc-7 artifact, verdict unchanged", "[integration][cli][debug]")
 {
-    rm("/tmp/orca_cli_keep.gcode.3mf"); // pre-clean: stale artifacts must not satisfy assertions
-    rm("/tmp/orca_cli_keep.json");
+    const std::string base = testutil::tmp_base("cli_keep");
+    rm(base + ".gcode.3mf"); // pre-clean: stale artifacts must not satisfy assertions
+    rm(base + ".json");
 
     CliResult r = run_cli(std::string(ORCA_TEST_FIXTURE_DIR "/toolpath_outside_mixed_7855.3mf -r \"")
-                          + ORCA_TEST_RESOURCES_ROOT + "\" -o /tmp/orca_cli_keep --keep-failed-gcode3mf");
+                          + ORCA_TEST_RESOURCES_ROOT + "\" -o " + base + " --keep-failed-gcode3mf");
     INFO(r.out);
     REQUIRE(r.exited);
     REQUIRE(r.exit_code == 7); // rc unchanged — the hatch is forensics, not delivery
 
     // The debug artifact is on disk for inspection...
-    REQUIRE(boost::filesystem::exists("/tmp/orca_cli_keep.gcode.3mf"));
+    REQUIRE(boost::filesystem::exists(base + ".gcode.3mf"));
     // ...and the JSON verdict is byte-for-byte the flag-off contract.
-    REQUIRE(boost::filesystem::exists("/tmp/orca_cli_keep.json"));
-    auto j = nlohmann::json::parse(read_file("/tmp/orca_cli_keep.json"));
+    REQUIRE(boost::filesystem::exists(base + ".json"));
+    auto j = nlohmann::json::parse(read_file(base + ".json"));
     REQUIRE_FALSE(j["success"].get<bool>());
     REQUIRE(j["exit_code"].get<int>() == 7);
     REQUIRE(j["error_code"].get<std::string>() == "TOOLPATH_OUTSIDE");
     REQUIRE(j["print_info_total"]["output_file"].get<std::string>().empty());
 
-    rm("/tmp/orca_cli_keep.gcode.3mf");
-    rm("/tmp/orca_cli_keep.json");
-    rm("/tmp/orca_cli_keep.log");
-    rm("/tmp/orca_cli_capture.txt");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
+    rm(cli_capture_path());
 }
 
 // ============================================================================
@@ -353,26 +374,28 @@ TEST_CASE("CLI: --keep-failed-gcode3mf keeps rc-7 artifact, verdict unchanged", 
 
 TEST_CASE("CLI: json stats file written on early failure; bare -j pre-fills (P-28)", "[integration][cli][json]")
 {
-    const std::string empty_res = "/tmp/orca_cli_empty_res";
+    const std::string empty_res = testutil::tmp_base("cli_empty_res");
     boost::system::error_code ec;
     boost::filesystem::create_directories(empty_res, ec); // stays empty: no vendor JSONs
 
-    // Pre-clean: stale files from a previous run must not satisfy exists()
-    // vacuously (test-artifact-stale-trap).
-    rm("/tmp/orca_cli_p28.json");
-    rm("/tmp/orca_cli_p28b.json");
-    rm("/tmp/orca_cli_p28.log");
-    rm("/tmp/orca_cli_p28b.log");
+    const std::string p28 = testutil::tmp_base("cli_p28");
+    const std::string p28b = testutil::tmp_base("cli_p28b");
+    // Defensive pre-clean: the base is process-unique, so no cross-run file
+    // can exist; this keeps exists() judging this run if it is re-executed.
+    rm(p28 + ".json");
+    rm(p28b + ".json");
+    rm(p28 + ".log");
+    rm(p28b + ".log");
 
     // Explicit -j value: file at the requested path even though rc=6.
     CliResult r = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" + empty_res
-                          + "\" -o /tmp/orca_cli_p28 -j /tmp/orca_cli_p28");
+                          + "\" -o " + p28 + " -j " + p28);
     INFO(r.out);
     REQUIRE(r.exited);
     REQUIRE(r.exit_code == 6);
-    REQUIRE(boost::filesystem::exists("/tmp/orca_cli_p28.json"));
+    REQUIRE(boost::filesystem::exists(p28 + ".json"));
     {
-        std::ifstream ifs("/tmp/orca_cli_p28.json");
+        std::ifstream ifs(p28 + ".json");
         auto jf = nlohmann::json::parse(ifs);
         REQUIRE(jf["exit_code"].get<int>() == 6);
         REQUIRE(jf["error_code"].get<std::string>() == "PRESETS_MISSING");
@@ -380,21 +403,21 @@ TEST_CASE("CLI: json stats file written on early failure; bare -j pre-fills (P-2
 
     // Bare -j (no value): pre-fills <output>.json, same unconditional write.
     CliResult rb = run_cli(std::string("\"") + ORCA_TEST_FIXTURE + "\" -r \"" + empty_res
-                           + "\" -o /tmp/orca_cli_p28b -j");
+                           + "\" -o " + p28b + " -j");
     INFO(rb.out);
     REQUIRE(rb.exited);
     REQUIRE(rb.exit_code == 6);
-    REQUIRE(boost::filesystem::exists("/tmp/orca_cli_p28b.json"));
+    REQUIRE(boost::filesystem::exists(p28b + ".json"));
     {
-        std::ifstream ifs("/tmp/orca_cli_p28b.json");
+        std::ifstream ifs(p28b + ".json");
         auto jf = nlohmann::json::parse(ifs);
         REQUIRE(jf["exit_code"].get<int>() == 6);
     }
 
-    rm("/tmp/orca_cli_p28.json");
-    rm("/tmp/orca_cli_p28b.json");
-    rm("/tmp/orca_cli_p28.log");
-    rm("/tmp/orca_cli_p28b.log");
-    rm("/tmp/orca_cli_capture.txt");
+    rm(p28 + ".json");
+    rm(p28b + ".json");
+    rm(p28 + ".log");
+    rm(p28b + ".log");
+    rm(cli_capture_path());
     boost::filesystem::remove_all(empty_res, ec);
 }

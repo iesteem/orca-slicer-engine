@@ -31,50 +31,40 @@
 
 #include <catch_amalgamated.hpp>
 
-#include <memory>
 #include <string>
-#include <vector>
 
 #include <boost/filesystem.hpp>
-
-#include "libslic3r/Utils.hpp"
 
 #include "Types.hpp"                   // IssueLevel, EXIT_OK
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
 
-// Same shape as test_need_support_on.cpp's run_on, including the
-// stale-artifact pre-clean: a leftover gcode.3mf from a killed previous run
-// must not satisfy the existence assertions below.
+// Run helper that also hands back the expected artifact path. The base is
+// process-unique, so a cross-process leftover cannot exist; the pre-clean only
+// keeps the path clean if the case is re-executed in-process (an occupied path
+// would silently relocate the output, P-17 trap).
 struct ShrinkRun
 {
     EngineRun run;      // destruction order: engine before temp_files
+    std::string base;   // process-unique base, also the source of output_file
     std::string output_file;
 };
 
 ShrinkRun run_on(const std::string& input_file, const char* tag)
 {
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    std::string base = std::string("/tmp/orca_test_wipetowershrink_") + tag;
-    boost::system::error_code ec;
-    boost::filesystem::remove(base + ".gcode.3mf", ec);
-
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = base;
-
     ShrinkRun r;
-    r.run.engine = std::make_unique<SliceEngine>(cfg, r.run.temp_files);
-    r.run.engine->run();
-    r.output_file = base + ".gcode.3mf";
+    r.base = testutil::tmp_base(std::string("wipetowershrink_") + tag);
+    r.output_file = r.base + ".gcode.3mf";
+
+    boost::system::error_code ec;
+    boost::filesystem::remove(r.output_file, ec);
+    boost::filesystem::remove(r.base + ".json", ec);
+    boost::filesystem::remove(r.base + ".log", ec);
+
+    testutil::run_engine_on(r.run, input_file, r.base);
     return r;
 }
 
@@ -125,4 +115,12 @@ TEST_CASE("Depth-direction tower overflow is auto-shrunk: rc=0 + WIPE_TOWER_SHRU
         REQUIRE(iss.level != IssueLevel::error);
         REQUIRE(iss.level != IssueLevel::serious_warning);
     }
+
+    // Success path owns a real ~8.5 MB artifact at a per-process-unique path:
+    // remove it (+ json/log siblings) or every suite run adds files nothing
+    // can ever reclaim (review 2026-12-02).
+    boost::system::error_code ec;
+    boost::filesystem::remove(e.output_file, ec);
+    boost::filesystem::remove(e.base + ".json", ec);
+    boost::filesystem::remove(e.base + ".log", ec);
 }

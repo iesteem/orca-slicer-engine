@@ -17,12 +17,9 @@
 
 #include <boost/filesystem.hpp>
 
-#include "libslic3r/Utils.hpp"         // set_data_dir / set_resources_dir
-
 #include "Types.hpp"                   // SliceOutputStats, Issue, IssueLevel
 #include "SliceEngine.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
 
@@ -31,9 +28,10 @@ struct PathCleanup {
     std::string path;
     explicit PathCleanup(std::string p) : path(std::move(p))
     {
-        // Pre-clean: a leftover artifact from a killed previous run (SIGTERM
-        // mid-case never reaches the destructor) must not satisfy a later
-        // run's exists()/file_size() assertions — stale-artifact false green.
+        // Pre-clean: the base is process-unique, so no cross-process leftover
+        // can exist; this guards in-process reuse of one base (the bv_dir
+        // case re-runs the same path) so exists()/file_size() assertions
+        // always inspect this run's artifact.
         boost::system::error_code ec;
         boost::filesystem::remove(path, ec);
     }
@@ -43,59 +41,31 @@ struct PathCleanup {
     }
 };
 
-// Drive the full pipeline on a fixture, writing output to /tmp (output_base)
-// so the fixtures directory is not polluted. Returns the engine by value-via-
-// unique_ptr so callers can inspect stats().
+// Full-pipeline run state for one fixture: owns the engine through EngineRun
+// (which keeps the temp_files reference valid) plus the expected /tmp artifact
+// path and its RAII cleanup. The base comes from testutil::tmp_base so the
+// fixtures directory is not polluted and concurrent processes never collide.
 struct SliceRun {
-    std::unique_ptr<SliceEngine> engine;
+    EngineRun run;
     std::string output_file;        // expected gcode.3mf path under /tmp
-    std::vector<std::string> temp_files;
     PathCleanup cleanup;
     SliceRun() : cleanup("") {}
 };
 
 std::unique_ptr<SliceRun> run_full(const char* fixture_path, const char* tag)
 {
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
     auto r = std::make_unique<SliceRun>();
-    std::string base = std::string("/tmp/orca_test_") + tag;
+    const std::string base = testutil::tmp_base(tag);
     r->output_file = base + ".gcode.3mf";
-    r->cleanup = PathCleanup(r->output_file);
+    r->cleanup = PathCleanup(r->output_file);   // pre-cleans before the run
 
-    EngineConfig cfg;
-    cfg.input_file = fixture_path;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = base;
-    r->engine = std::make_unique<SliceEngine>(cfg, r->temp_files);
-    r->engine->run();   // run; callers assert the outcome
+    testutil::run_engine_on(r->run, fixture_path, base);
     return r;
 }
 
 // (A format/single-plate override overload of run_full lived here until plate
 // selection was removed on 2026-11-11 — the engine now always slices all
 // plates; the 2-arg overload above covers every case.)
-
-// Does the global issues list contain a given code at a given level?
-bool has_global_issue(const SliceOutputStats& s, const std::string& code, IssueLevel level)
-{
-    for (const auto& iss : s.issues)
-        if (iss.code == code && iss.level == level)
-            return true;
-    return false;
-}
-
-// Same, but scoped to one plate (Issue::plate_id holds the internal 0-based
-// plate index; the JSON layer converts to 1-based for display).
-bool has_plate_issue(const SliceOutputStats& s, int plate_id, const std::string& code, IssueLevel level)
-{
-    for (const auto& iss : s.issues)
-        if (iss.plate_id == plate_id && iss.code == code && iss.level == level)
-            return true;
-    return false;
-}
 
 } // namespace
 
@@ -109,10 +79,10 @@ TEST_CASE("Clean model slices end-to-end and produces gcode.3mf", "[integration]
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/geom_above_bed_ok.3mf", "above_bed_ok");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE_FALSE(r->engine->stats().plates.empty());
+    REQUIRE(r->run->stats().success);
+    REQUIRE_FALSE(r->run->stats().plates.empty());
 
-    const auto& plate = r->engine->stats().plates.front();
+    const auto& plate = r->run->stats().plates.front();
     REQUIRE(plate.success);
     REQUIRE(plate.gcode_file == r->output_file);
 
@@ -125,8 +95,8 @@ TEST_CASE("Clean model slices end-to-end and produces gcode.3mf", "[integration]
     REQUIRE(plate.total_filament_g > 0.0);
     REQUIRE(plate.print_time > 0.0f);
 
-    REQUIRE(!r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(!r->run->any_error());
+    REQUIRE(r->run->exit_code() == 0);
 }
 
 // ============================================================================
@@ -139,13 +109,13 @@ TEST_CASE("Out-of-bed model fails at build-volume check", "[integration][slice][
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/slice_oob_fail.3mf", "oob_fail");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
 
     // The plate exists but did not produce output.
-    REQUIRE_FALSE(r->engine->stats().plates.empty());
-    const auto& plate = r->engine->stats().plates.front();
+    REQUIRE_FALSE(r->run->stats().plates.empty());
+    const auto& plate = r->run->stats().plates.front();
     REQUIRE_FALSE(plate.success);
     REQUIRE(plate.gcode_file.empty());
 
@@ -153,7 +123,7 @@ TEST_CASE("Out-of-bed model fails at build-volume check", "[integration][slice][
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
     // The failure must be classified as a build-volume XY error.
-    REQUIRE(has_global_issue(r->engine->stats(), "BUILD_VOLUME_OUTSIDE_XY", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "BUILD_VOLUME_OUTSIDE_XY", IssueLevel::error));
 }
 
 // ============================================================================
@@ -164,12 +134,12 @@ TEST_CASE("Too-tall model fails at build-volume check", "[integration][slice][fa
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/geom_too_high.3mf", "too_high");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(has_global_issue(r->engine->stats(), "BUILD_VOLUME_TOO_HIGH", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "BUILD_VOLUME_TOO_HIGH", IssueLevel::error));
 }
 
 // ============================================================================
@@ -181,12 +151,12 @@ TEST_CASE("Partial-sink model slices with a below-bed warning", "[integration][s
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/geom_partial_sink_ok.3mf", "partial_sink_ok");
 
-    REQUIRE(r->engine->stats().success);
+    REQUIRE(r->run->stats().success);
     REQUIRE(boost::filesystem::exists(r->output_file));
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(r->run->exit_code() == 0);
 
     // The below-bed notice must be surfaced as a warning.
-    REQUIRE(has_global_issue(r->engine->stats(), "OBJECT_INTENTIONALLY_BELOW_BED", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "OBJECT_INTENTIONALLY_BELOW_BED", IssueLevel::warning));
 }
 
 // ============================================================================
@@ -199,15 +169,15 @@ TEST_CASE("Fully-below-bed model is auto-raised with an adjusted warning", "[int
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/geom_fully_below_bed.3mf", "fully_below_bed");
 
-    REQUIRE(r->engine->stats().success);
+    REQUIRE(r->run->stats().success);
     REQUIRE(boost::filesystem::exists(r->output_file));
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(r->run->exit_code() == 0);
 
     // The lift must be surfaced as a warning (bake_instance_z_into_mesh,
     // SliceEngineGeometry.cpp).
-    REQUIRE(has_global_issue(r->engine->stats(), "OBJECT_BELOW_BED_ADJUSTED", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "OBJECT_BELOW_BED_ADJUSTED", IssueLevel::warning));
     // It was lifted, not left intentionally sunk.
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "OBJECT_INTENTIONALLY_BELOW_BED", IssueLevel::warning));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "OBJECT_INTENTIONALLY_BELOW_BED", IssueLevel::warning));
 }
 
 // ============================================================================
@@ -240,21 +210,21 @@ TEST_CASE("Failed plate suppresses gcode.3mf packaging (all-or-nothing)", "[inte
     // slice_oob_fail.3mf: single plate, build-volume XY failure.
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/slice_oob_fail.3mf", "oob_no_package");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
 
     // A placeholder failed plate exists (build-volume issue has a real plate_id,
     // so patch_orphan_plate_issues creates one). This is the load-bearing
     // contrast with Case 6: plates is NON-empty here.
-    REQUIRE_FALSE(r->engine->stats().plates.empty());
-    const auto& plate = r->engine->stats().plates.front();
+    REQUIRE_FALSE(r->run->stats().plates.empty());
+    const auto& plate = r->run->stats().plates.front();
     REQUIRE_FALSE(plate.success);
     REQUIRE(plate.gcode_file.empty());  // assemble_plate_stats returns early on failure
 
     // Core gate assertion: m_any_error=true suppresses package_output() even
     // though stats.plates is non-empty. No gcode.3mf is produced.
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_test_oob_no_package.gcode.3mf"));
+    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 }
 
 // (Case 8 removed 2026-08-25: depended on a ~30MB fixture in the external
@@ -281,13 +251,13 @@ TEST_CASE("Wipe tower fixture stays in-bed on 2.4.1 base (Case 9 fixture drift)"
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/wipe_tower_toolpath_outside.3mf", "wipe_tower_inbed");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
     REQUIRE(boost::filesystem::exists(r->output_file));
 
     // Single plate: clean success, no out-of-bed flag anywhere.
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    const auto& p = r->engine->stats().plates[0];
+    REQUIRE(r->run->stats().plates.size() == 1);
+    const auto& p = r->run->stats().plates[0];
     REQUIRE(p.success);
     REQUIRE_FALSE(p.toolpath_outside);
     bool has_issue = false;
@@ -295,7 +265,7 @@ TEST_CASE("Wipe tower fixture stays in-bed on 2.4.1 base (Case 9 fixture drift)"
         if (iss.code == "TOOLPATH_OUTSIDE" && iss.level == IssueLevel::error)
             has_issue = true;
     REQUIRE_FALSE(has_issue);
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "TOOLPATH_OUTSIDE", IssueLevel::error));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "TOOLPATH_OUTSIDE", IssueLevel::error));
 }
 
 // (Case 10 removed 2026-08-25: the 5479 ToolOrdering heap-corruption
@@ -317,16 +287,16 @@ TEST_CASE("Toolpath outside on 2-plate project: only offending plate flagged", "
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/toolpath_outside_mixed_7855.3mf", "outside_mixed");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 7);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 7);
     // Struct mirror stamped at the build_statistics() tail (JSON exit_code
     // reads this field) — must agree with the rc the C API returns.
-    REQUIRE(r->engine->stats().exit_code == 7);
+    REQUIRE(r->run->stats().exit_code == 7);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(r->engine->stats().plates.size() == 2);
+    REQUIRE(r->run->stats().plates.size() == 2);
     int flagged = 0;
-    for (const auto& p : r->engine->stats().plates) {
+    for (const auto& p : r->run->stats().plates) {
         bool has_outside = false;
         for (const auto& iss : p.issues)
             if (iss.code == "TOOLPATH_OUTSIDE" && iss.level == IssueLevel::error) {
@@ -361,12 +331,12 @@ TEST_CASE("Toolpath outside: object-owned skirt attributed to the object name", 
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/toolpath_outside_object_skirt.3mf", "outside_object");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 7);
-    REQUIRE(r->engine->stats().exit_code == 7);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 7);
+    REQUIRE(r->run->stats().exit_code == 7);
 
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    const auto& p = r->engine->stats().plates[0];
+    REQUIRE(r->run->stats().plates.size() == 1);
+    const auto& p = r->run->stats().plates[0];
     REQUIRE_FALSE(p.success);
     REQUIRE(p.toolpath_outside);
 
@@ -397,12 +367,12 @@ TEST_CASE("Toolpath outside: as-delivered user cube attributes object name (left
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/toolpath_outside_object_skirt_left.3mf", "outside_object_left");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 7);
-    REQUIRE(r->engine->stats().exit_code == 7);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 7);
+    REQUIRE(r->run->stats().exit_code == 7);
 
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    const auto& p = r->engine->stats().plates[0];
+    REQUIRE(r->run->stats().plates.size() == 1);
+    const auto& p = r->run->stats().plates[0];
     REQUIRE_FALSE(p.success);
     REQUIRE(p.toolpath_outside);
 
@@ -429,9 +399,9 @@ TEST_CASE("Model with missing config keys slices via backfill (historical 44ae S
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/missing_keys_backfill_10632.3mf", "backfill_10632");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
-    REQUIRE(r->engine->stats().plates.size() == 1);
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
+    REQUIRE(r->run->stats().plates.size() == 1);
     REQUIRE(boost::filesystem::exists(r->output_file));
 }
 
@@ -453,26 +423,26 @@ TEST_CASE("Four-plate project: build-volume failure on one plate, clean siblings
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/cylinder_four_plate_mixed.3mf", "cyl_mixed");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 6);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(r->engine->stats().plates.size() == 4);
+    REQUIRE(r->run->stats().plates.size() == 4);
     // Plate 1: was TOOLPATH_OUTSIDE + BED_FILAMENT_MISMATCH pre-2.4.1; now a
     // clean plate (fixture-drift pin — flip red if out-of-bed ever returns).
-    REQUIRE(r->engine->stats().plates[0].success);
-    REQUIRE_FALSE(r->engine->stats().plates[0].toolpath_outside);
+    REQUIRE(r->run->stats().plates[0].success);
+    REQUIRE_FALSE(r->run->stats().plates[0].toolpath_outside);
     // Plate 2: clean sibling must succeed despite neighbours failing.
-    REQUIRE(r->engine->stats().plates[1].success);
+    REQUIRE(r->run->stats().plates[1].success);
     // Plate 3: build-volume XY rejection (preprocessing).
-    REQUIRE_FALSE(r->engine->stats().plates[2].success);
+    REQUIRE_FALSE(r->run->stats().plates[2].success);
     bool has_bv = false;
-    for (const auto& iss : r->engine->stats().plates[2].issues)
+    for (const auto& iss : r->run->stats().plates[2].issues)
         if (iss.code == "BUILD_VOLUME_OUTSIDE_XY" && iss.level == IssueLevel::error)
             has_bv = true;
     REQUIRE(has_bv);
     // Plate 4: clean sibling.
-    REQUIRE(r->engine->stats().plates[3].success);
+    REQUIRE(r->run->stats().plates[3].success);
 }
 
 // ============================================================================
@@ -501,10 +471,10 @@ TEST_CASE("Build-volume directional errors: each boundary direction produces its
     {
         INFO("fixture: " << c.fixture);
         auto r = run_full((std::string(ORCA_TEST_FIXTURE_DIR) + "/build_volume_dir/" + c.fixture + ".3mf").c_str(), "bv_dir");
-        REQUIRE_FALSE(r->engine->stats().success);
-        REQUIRE(r->engine->exit_code() == 6);
+        REQUIRE_FALSE(r->run->stats().success);
+        REQUIRE(r->run->exit_code() == 6);
         bool found = false;
-        for (const auto& iss : r->engine->stats().issues)
+        for (const auto& iss : r->run->stats().issues)
             if (iss.code == "BUILD_VOLUME_OUTSIDE_XY" || iss.code == "BUILD_VOLUME_TOO_HIGH")
                 if (iss.message.find(c.needle) != std::string::npos)
                     found = true;
@@ -518,10 +488,10 @@ TEST_CASE("Fully-outside instance blocks at preprocess with dedicated error (左
     // still placed on the plate. Desktop blocks this at validation; the engine
     // previously emitted only a warning and failed later at post-processing.
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/build_volume_dir/左右都出.3mf", "bv_fully");
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 6);
     bool found = false;
-    for (const auto& iss : r->engine->stats().issues)
+    for (const auto& iss : r->run->stats().issues)
         if (iss.code == "BUILD_VOLUME_FULLY_OUTSIDE" && iss.level == IssueLevel::error)
             found = true;
     REQUIRE(found);
@@ -531,10 +501,10 @@ TEST_CASE("Fully-outside instance blocks at preprocess with dedicated error (左
 TEST_CASE("Multi-direction overflow lists every crossed edge (上下左右侧超出)", "[integration][slice][fail][buildvol]")
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/build_volume_dir/上下左右侧超出.3mf", "bv_multi");
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 6);
     int xy_errors = 0;
-    for (const auto& iss : r->engine->stats().issues)
+    for (const auto& iss : r->run->stats().issues)
         if (iss.code == "BUILD_VOLUME_OUTSIDE_XY" && iss.level == IssueLevel::error)
             ++xy_errors;
     // Crosses Y-high, Y-low and X-high: at least three directional errors.
@@ -554,12 +524,12 @@ TEST_CASE("Fully-outside-XY model blocked at pre-process (exit 6)", "[integratio
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/build_volume/fully_outside_xy.3mf", "fully_outside_xy");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(has_global_issue(r->engine->stats(), "BUILD_VOLUME_FULLY_OUTSIDE", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "BUILD_VOLUME_FULLY_OUTSIDE", IssueLevel::error));
 }
 
 // ============================================================================
@@ -585,18 +555,18 @@ TEST_CASE("Too-high + fully-outside model: double error, aborted before slicing"
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/build_volume/too_high_and_fully_outside.3mf", "too_high_fully_outside");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
     // Blocking error present; BUILD_VOLUME_TOO_HIGH must NOT appear (the
     // pre-check aborts before Print::validate — see the case comment).
-    REQUIRE(has_global_issue(r->engine->stats(), "BUILD_VOLUME_FULLY_OUTSIDE", IssueLevel::error));
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "BUILD_VOLUME_TOO_HIGH", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "BUILD_VOLUME_FULLY_OUTSIDE", IssueLevel::error));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "BUILD_VOLUME_TOO_HIGH", IssueLevel::error));
 
     // Aborted before slicing: no post-processing toolpath diagnostics.
-    for (const auto& iss : r->engine->stats().issues) {
+    for (const auto& iss : r->run->stats().issues) {
         REQUIRE_FALSE(iss.code == "TOOLPATH_OUTSIDE");
         REQUIRE_FALSE(iss.code == "TOOL_HEIGHT_OUTSIDE");
     }
@@ -620,14 +590,14 @@ TEST_CASE("Straddling object with 0.05mm above bed: preserved, empty layers, exi
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/geom_straddle_empty_layers.3mf", "straddle_empty_layers");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 4);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 4);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(has_global_issue(r->engine->stats(), "SLICING_FATAL_ERROR", IssueLevel::error));
-    REQUIRE(has_global_issue(r->engine->stats(), "OBJECT_INTENTIONALLY_BELOW_BED", IssueLevel::warning));
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "OBJECT_BELOW_BED_ADJUSTED", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "SLICING_FATAL_ERROR", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "OBJECT_INTENTIONALLY_BELOW_BED", IssueLevel::warning));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "OBJECT_BELOW_BED_ADJUSTED", IssueLevel::warning));
 }
 
 // ============================================================================
@@ -642,19 +612,13 @@ TEST_CASE("Straddling object with 0.05mm above bed: preserved, empty layers, exi
 // ============================================================================
 TEST_CASE("Multi-plate with one empty plate: benign skip, partial success", "[integration][slice][ok][empty_plate]")
 {
-    // Pre-clean (stale-artifact trap): generate_output_path silently relocates
-    // to a timestamped path when the target exists, which would make the
-    // exists() assertions below pass vacuously against a stale file.
-    boost::system::error_code ec;
-    boost::filesystem::remove("/tmp/orca_test_empty_plate_skip.gcode.3mf", ec);
-
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/slice_empty_plate_skip.3mf", "empty_plate_skip");
 
     // Partial success: good plate sliced and packaged; empty plate is a
     // benign skip (desktop parity), not a failure.
-    REQUIRE(r->engine->stats().success);
-    REQUIRE_FALSE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(r->run->stats().success);
+    REQUIRE_FALSE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 0);
     REQUIRE(boost::filesystem::exists(r->output_file));
 
     // The skip is visible as a warning attributed to the second plate
@@ -662,15 +626,15 @@ TEST_CASE("Multi-plate with one empty plate: benign skip, partial success", "[in
     // plates[] holds only the sliced plate, so overall success is untouched
     // (patch_orphan_plate_issues fabricates placeholders for error-level
     // orphans only).
-    REQUIRE(has_plate_issue(r->engine->stats(), 1, "EMPTY_PLATE", IssueLevel::warning));
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    REQUIRE(r->engine->stats().plates.front().plate_id == 0);
-    REQUIRE(r->engine->stats().plates.front().success);
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 1, "EMPTY_PLATE", IssueLevel::warning));
+    REQUIRE(r->run->stats().plates.size() == 1);
+    REQUIRE(r->run->stats().plates.front().plate_id == 0);
+    REQUIRE(r->run->stats().plates.front().success);
 
     // P-24 quiet path: this fixture's explicit map agrees with geometry, so
     // the always-rebuild reassignment must be a no-op and stay SILENT —
     // desktop-authored files never see a PLATE_MEMBERSHIP_REBUILT tip.
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
 }
 
 // ============================================================================
@@ -690,28 +654,24 @@ TEST_CASE("Multi-plate with one empty plate: benign skip, partial success", "[in
 // ============================================================================
 TEST_CASE("All plates empty: zero product fails with exit 6 and both skips visible", "[integration][slice][fail][empty_plate]")
 {
-    // Pre-clean (stale-artifact trap), same rationale as Case 16.
-    boost::system::error_code ec;
-    boost::filesystem::remove("/tmp/orca_test_all_plates_empty.gcode.3mf", ec);
-
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/slice_all_plates_empty_fail.3mf", "all_plates_empty");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
     // Both skips visible, each attributed to its own plate.
-    REQUIRE(has_plate_issue(r->engine->stats(), 0, "EMPTY_PLATE", IssueLevel::warning));
-    REQUIRE(has_plate_issue(r->engine->stats(), 1, "EMPTY_PLATE", IssueLevel::warning));
-    REQUIRE(r->engine->stats().plates.empty());
-    REQUIRE(r->engine->stats().error_message == "No plates completed successfully");
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "EMPTY_PLATE", IssueLevel::warning));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 1, "EMPTY_PLATE", IssueLevel::warning));
+    REQUIRE(r->run->stats().plates.empty());
+    REQUIRE(r->run->stats().error_message == "No plates completed successfully");
     // Zero-product observability (P-23 Fix B): the failure must be visible
     // at error level in the issue list, not only via error_message/exit code.
-    REQUIRE(has_global_issue(r->engine->stats(), "NO_PLATES_PRODUCED", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "NO_PLATES_PRODUCED", IssueLevel::error));
     // The rebuild ran but enrolled nothing (unprintable instance excluded),
     // so it must stay silent — no tip.
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
 }
 
 // ============================================================================
@@ -733,12 +693,12 @@ TEST_CASE("Object-level speed override via different_settings_to_system: no find
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/4e59b4a1a391c740.3mf", "findmax_speed_override");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
-    REQUIRE_FALSE(r->engine->any_error());
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
+    REQUIRE_FALSE(r->run->any_error());
 
-    REQUIRE(r->engine->stats().plates.size() == 2);
-    for (const auto& plate : r->engine->stats().plates)
+    REQUIRE(r->run->stats().plates.size() == 2);
+    for (const auto& plate : r->run->stats().plates)
         REQUIRE(plate.success);
 
     REQUIRE(boost::filesystem::exists(r->output_file));
@@ -770,18 +730,18 @@ TEST_CASE("P-08 model re-saved via Orca import: in-bounds tower, refused for flo
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/wipe_tower_import_regen_ok.3mf", "wipe_tower_regen_ok");
 
     // New delivery contract: refused, not delivered.
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 7);
-    REQUIRE(r->engine->any_error());
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 7);
+    REQUIRE(r->run->any_error());
 
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    const auto& p = r->engine->stats().plates[0];
+    REQUIRE(r->run->stats().plates.size() == 1);
+    const auto& p = r->run->stats().plates[0];
     REQUIRE_FALSE(p.success);
 
     // P-08 control half: the tower position was the only P-08 problem — with
     // the regenerated in-bounds tower there is still no TOOLPATH_OUTSIDE.
     REQUIRE_FALSE(p.toolpath_outside);
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "TOOLPATH_OUTSIDE", IssueLevel::error));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "TOOLPATH_OUTSIDE", IssueLevel::error));
 
     // Escalation half: exactly two per-object PRINT_NEED_SUPPORT_ON errors
     // (FRAME REAR.stl and Toy Truck Olik.stl, both floating cantilever).
@@ -811,19 +771,19 @@ TEST_CASE("Plate-less 3MF slices as synthesized single plate", "[integration][sl
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/plateless_single.3mf", "plateless_single");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
-    REQUIRE_FALSE(r->engine->any_error());
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
+    REQUIRE_FALSE(r->run->any_error());
 
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    const auto& p = r->engine->stats().plates[0];
+    REQUIRE(r->run->stats().plates.size() == 1);
+    const auto& p = r->run->stats().plates[0];
     REQUIRE(p.success);
 
     // Desktop golden: 21.28 g single object — bracket it loosely.
     REQUIRE(p.total_filament_g > 5.0);
     REQUIRE(p.total_filament_g < 40.0);
 
-    REQUIRE(has_global_issue(r->engine->stats(), "PLATE_DATA_SYNTHESIZED", IssueLevel::tip));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "PLATE_DATA_SYNTHESIZED", IssueLevel::tip));
 
     REQUIRE(boost::filesystem::exists(r->output_file));
     REQUIRE(boost::filesystem::file_size(r->output_file) > 1000);
@@ -839,12 +799,12 @@ TEST_CASE("Plate-less 3MF with baked instance Z slices clean", "[integration][sl
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/plateless_zbake.3mf", "plateless_zbake");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    REQUIRE(r->engine->stats().plates[0].success);
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
+    REQUIRE(r->run->stats().plates.size() == 1);
+    REQUIRE(r->run->stats().plates[0].success);
 
-    REQUIRE(has_global_issue(r->engine->stats(), "PLATE_DATA_SYNTHESIZED", IssueLevel::tip));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "PLATE_DATA_SYNTHESIZED", IssueLevel::tip));
     REQUIRE(boost::filesystem::exists(r->output_file));
 }
 
@@ -858,15 +818,15 @@ TEST_CASE("Plate-less 3MF with all objects unprintable fails loudly", "[integrat
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/plateless_unprintable.3mf", "plateless_unprintable");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
 
-    REQUIRE(has_global_issue(r->engine->stats(), "PLATELESS_NO_PRINTABLE_INSTANCES", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "PLATELESS_NO_PRINTABLE_INSTANCES", IssueLevel::error));
     // Fix B suppression gate (P-23): the failure is already attributed by the
     // specific PLATELESS_NO_PRINTABLE_INSTANCES error, so the generic
     // NO_PLATES_PRODUCED must stay silent — single attribution.
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "NO_PLATES_PRODUCED", IssueLevel::error));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "NO_PLATES_PRODUCED", IssueLevel::error));
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 }
 
@@ -882,11 +842,11 @@ TEST_CASE("Plate-less 3MF with out-of-bed object fails at build-volume", "[integ
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/plateless_oob_fail.3mf", "plateless_oob_fail");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
 
-    REQUIRE(has_global_issue(r->engine->stats(), "BUILD_VOLUME_OUTSIDE_XY", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "BUILD_VOLUME_OUTSIDE_XY", IssueLevel::error));
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 }
 
@@ -907,11 +867,11 @@ TEST_CASE("Height range without layer_height no longer crashes; sanitized with w
 
     // Pre-fix this was a SIGSEGV (rc 139); the whole regression contract is
     // reaching these assertions at all.
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
     REQUIRE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(has_global_issue(r->engine->stats(), "CONFIG_INVALID_LAYER_RANGE", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "CONFIG_INVALID_LAYER_RANGE", IssueLevel::warning));
 }
 
 // ============================================================================
@@ -928,12 +888,12 @@ TEST_CASE("Height range with out-of-range filament id slices with visible warnin
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/layer_range_oob_filament.3mf", "lr_oob_filament");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
     REQUIRE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(has_global_issue(r->engine->stats(), "CONFIG_INVALID_LAYER_RANGE", IssueLevel::warning));
-    REQUIRE_FALSE(r->engine->stats().mixed_filament_used);
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "CONFIG_INVALID_LAYER_RANGE", IssueLevel::warning));
+    REQUIRE_FALSE(r->run->stats().mixed_filament_used);
 }
 
 // ============================================================================
@@ -951,18 +911,18 @@ TEST_CASE("Complete height ranges on the filament-id boundary stay warning-free"
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/layer_range_valid_boundary.3mf", "lr_valid_boundary");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
     REQUIRE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "CONFIG_INVALID_LAYER_RANGE", IssueLevel::warning));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "CONFIG_INVALID_LAYER_RANGE", IssueLevel::warning));
 
     // The ranges must also take EFFECT — a sanitizer that dropped them would
     // pass the warning check vacuously. wall comes from slot 1 (engine id 0),
     // sparse infill from slot 4 (engine id 3): both must carry real usage.
-    REQUIRE(!r->engine->stats().plates.empty());
+    REQUIRE(!r->run->stats().plates.empty());
     std::set<int> used;
-    for (const auto& kv : r->engine->stats().plates[0].filament_used_g)
+    for (const auto& kv : r->run->stats().plates[0].filament_used_g)
         used.insert(kv.first);
     REQUIRE(used.count(0) == 1);
     REQUIRE(used.count(3) == 1);
@@ -990,16 +950,16 @@ TEST_CASE("MakerWorld 3MF without membership slices via geometric rebuild", "[in
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/1e9d9919e7955ce4.3mf", "mw_membership");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
-    REQUIRE_FALSE(r->engine->any_error());
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
+    REQUIRE_FALSE(r->run->any_error());
 
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    REQUIRE(r->engine->stats().plates[0].success);
-    REQUIRE(r->engine->stats().plates[0].total_filament_g > 5.0);
-    REQUIRE(r->engine->stats().plates[0].total_filament_g < 40.0);
+    REQUIRE(r->run->stats().plates.size() == 1);
+    REQUIRE(r->run->stats().plates[0].success);
+    REQUIRE(r->run->stats().plates[0].total_filament_g > 5.0);
+    REQUIRE(r->run->stats().plates[0].total_filament_g < 40.0);
 
-    REQUIRE(has_global_issue(r->engine->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
     REQUIRE(boost::filesystem::exists(r->output_file));
     REQUIRE(boost::filesystem::file_size(r->output_file) > 1000);
 }
@@ -1016,14 +976,14 @@ TEST_CASE("Membership rebuild assigns the cube and skips the genuinely empty sib
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/slice_membership_rebuilt_2plate.3mf", "membership_2plate");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
 
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    REQUIRE(r->engine->stats().plates[0].success);
+    REQUIRE(r->run->stats().plates.size() == 1);
+    REQUIRE(r->run->stats().plates[0].success);
 
-    REQUIRE(has_global_issue(r->engine->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
-    REQUIRE(has_plate_issue(r->engine->stats(), 1, "EMPTY_PLATE", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 1, "EMPTY_PLATE", IssueLevel::warning));
 
     REQUIRE(boost::filesystem::exists(r->output_file));
 }
@@ -1047,25 +1007,25 @@ TEST_CASE("Production 8-plate misaligned membership slices via always-rebuild", 
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/2d986d79661ffb62.3mf", "p24_misaligned8");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
-    REQUIRE_FALSE(r->engine->any_error());
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
+    REQUIRE_FALSE(r->run->any_error());
 
-    REQUIRE(r->engine->stats().plates.size() == 8);
+    REQUIRE(r->run->stats().plates.size() == 8);
     for (int i = 0; i < 8; ++i)
     {
-        const auto& plate = r->engine->stats().plates[i];
+        const auto& plate = r->run->stats().plates[i];
         REQUIRE(plate.plate_id == i);
         REQUIRE(plate.success);
         REQUIRE(plate.total_filament_g > 0.0);
         REQUIRE(plate.print_time > 0.0f);
     }
 
-    REQUIRE(has_global_issue(r->engine->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
     // Every object lands on some plate cell under the geometric assignment —
     // nothing may be dropped, and the old false positive must be gone.
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "INSTANCE_NOT_ON_ANY_PLATE", IssueLevel::warning));
-    REQUIRE_FALSE(has_global_issue(r->engine->stats(), "BUILD_VOLUME_FULLY_OUTSIDE", IssueLevel::error));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "INSTANCE_NOT_ON_ANY_PLATE", IssueLevel::warning));
+    REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "BUILD_VOLUME_FULLY_OUTSIDE", IssueLevel::error));
 
     REQUIRE(boost::filesystem::exists(r->output_file));
     REQUIRE(boost::filesystem::file_size(r->output_file) > 1000);
@@ -1087,20 +1047,20 @@ TEST_CASE("Off-grid instance warns but sibling plate still slices", "[integratio
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/slice_offgrid_sibling_ok.3mf", "offgrid_sibling_ok");
 
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
-    REQUIRE_FALSE(r->engine->any_error());
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
+    REQUIRE_FALSE(r->run->any_error());
 
     // Only the sibling produced; the off-grid instance belongs to no plate,
     // and plate 1's cell is empty -> benign skip, not a failure.
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    REQUIRE(r->engine->stats().plates[0].plate_id == 1);
-    REQUIRE(r->engine->stats().plates[0].success);
-    REQUIRE(r->engine->stats().plates[0].total_filament_g > 0.0);
+    REQUIRE(r->run->stats().plates.size() == 1);
+    REQUIRE(r->run->stats().plates[0].plate_id == 1);
+    REQUIRE(r->run->stats().plates[0].success);
+    REQUIRE(r->run->stats().plates[0].total_filament_g > 0.0);
 
-    REQUIRE(has_global_issue(r->engine->stats(), "INSTANCE_NOT_ON_ANY_PLATE", IssueLevel::warning));
-    REQUIRE(has_plate_issue(r->engine->stats(), 0, "EMPTY_PLATE", IssueLevel::warning));
-    REQUIRE(has_global_issue(r->engine->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "INSTANCE_NOT_ON_ANY_PLATE", IssueLevel::warning));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "EMPTY_PLATE", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
 
     REQUIRE(boost::filesystem::exists(r->output_file));
     REQUIRE(boost::filesystem::file_size(r->output_file) > 1000);
@@ -1119,14 +1079,14 @@ TEST_CASE("Sole off-grid instance: warning plus zero-product exit 6", "[integrat
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/slice_offgrid_sole_fail.3mf", "offgrid_sole_fail");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
-    REQUIRE(r->engine->stats().plates.empty());
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
+    REQUIRE(r->run->stats().plates.empty());
 
-    REQUIRE(has_global_issue(r->engine->stats(), "INSTANCE_NOT_ON_ANY_PLATE", IssueLevel::warning));
-    REQUIRE(has_plate_issue(r->engine->stats(), 0, "EMPTY_PLATE", IssueLevel::warning));
-    REQUIRE(has_global_issue(r->engine->stats(), "NO_PLATES_PRODUCED", IssueLevel::error));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "INSTANCE_NOT_ON_ANY_PLATE", IssueLevel::warning));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "EMPTY_PLATE", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "NO_PLATES_PRODUCED", IssueLevel::error));
 
     // Nothing may be packaged for a zero-product run.
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
@@ -1152,11 +1112,11 @@ TEST_CASE("Height range sanitize survives missing global layer_height key", "[in
 
     // Pre-fix this was a SIGSEGV (rc 139) inside sanitize_layer_config_ranges;
     // the whole regression contract is reaching these assertions at all.
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
     REQUIRE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(has_global_issue(r->engine->stats(), "CONFIG_INVALID_LAYER_RANGE", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "CONFIG_INVALID_LAYER_RANGE", IssueLevel::warning));
 }
 
 // ============================================================================
@@ -1192,20 +1152,20 @@ TEST_CASE("Build-volume failure still collects config-check errors", "[integrati
     // never produced for this plate.
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/multi_error/build_volume_by_object_temp_mix.3mf", "collect_all_bv");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
     // Triple collection: build volume + by-object + temp mixing.
-    REQUIRE(has_plate_issue(r->engine->stats(), 0, "BUILD_VOLUME_OUTSIDE_XY", IssueLevel::error));
-    REQUIRE(has_plate_issue(r->engine->stats(), 0, "PRINT_BY_OBJECT_CAUTION", IssueLevel::error));
-    REQUIRE(has_plate_issue(r->engine->stats(), 0, "FILAMENT_TEMP_MIXING", IssueLevel::error));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "BUILD_VOLUME_OUTSIDE_XY", IssueLevel::error));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "PRINT_BY_OBJECT_CAUTION", IssueLevel::error));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "FILAMENT_TEMP_MIXING", IssueLevel::error));
 
     // D3: the plate has no slice result, so its placeholder entry in plates[]
     // must carry ALL its error issues, not just the first.
     const SliceOutputStats::PlateStats* placeholder = nullptr;
-    for (const auto& p : r->engine->stats().plates)
+    for (const auto& p : r->run->stats().plates)
         if (p.plate_id == 0) { placeholder = &p; break; }
     REQUIRE(placeholder != nullptr);
     REQUIRE_FALSE(placeholder->success);
@@ -1215,7 +1175,7 @@ TEST_CASE("Build-volume failure still collects config-check errors", "[integrati
     REQUIRE(placeholder_errors == 3);
 
     // Condemned before slicing: no toolpath diagnostics may appear.
-    for (const auto& iss : r->engine->stats().issues) {
+    for (const auto& iss : r->run->stats().issues) {
         REQUIRE_FALSE(iss.code == "TOOLPATH_OUTSIDE");
         REQUIRE_FALSE(iss.code == "TOOL_HEIGHT_OUTSIDE");
     }
@@ -1229,19 +1189,19 @@ TEST_CASE("Validate-path error still collects config-check errors", "[integratio
     // never produced. All three must now be reported together.
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/multi_error/validate_by_object_temp_mix.3mf", "collect_all_val");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(has_plate_issue(r->engine->stats(), 0, "PRINT_VALIDATE_OBJECT_COLLISION_SEQ", IssueLevel::error));
-    REQUIRE(has_plate_issue(r->engine->stats(), 0, "PRINT_BY_OBJECT_CAUTION", IssueLevel::error));
-    REQUIRE(has_plate_issue(r->engine->stats(), 0, "FILAMENT_TEMP_MIXING", IssueLevel::error));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "PRINT_VALIDATE_OBJECT_COLLISION_SEQ", IssueLevel::error));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "PRINT_BY_OBJECT_CAUTION", IssueLevel::error));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "FILAMENT_TEMP_MIXING", IssueLevel::error));
 
     // D3 for the normal path: validate errors orphan their plate too (no
     // slice result), so the placeholder must again carry all three errors.
     const SliceOutputStats::PlateStats* placeholder = nullptr;
-    for (const auto& p : r->engine->stats().plates)
+    for (const auto& p : r->run->stats().plates)
         if (p.plate_id == 0) { placeholder = &p; break; }
     REQUIRE(placeholder != nullptr);
     REQUIRE_FALSE(placeholder->success);
@@ -1282,17 +1242,17 @@ TEST_CASE("NaN instance offset on healthy object is reset and slices", "[integra
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/geom_nan_offset_reset_ok.3mf", "nan_offset_ok");
 
     // The rescue path: offset z reset to 0, cube lands on the bed, full slice.
-    REQUIRE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 0);
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
     REQUIRE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(has_global_issue(r->engine->stats(), "INSTANCE_OFFSET_NON_FINITE", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "INSTANCE_OFFSET_NON_FINITE", IssueLevel::warning));
 
     // Zero error-level issues at all (measured: only warnings, incl. the
     // intentional below-bed note after the reset). Old code could not reach
     // rc=0 on this input — the NaN-blind z range flung the mesh out of the
     // build volume and condemned the plate.
-    for (const auto& iss : r->engine->stats().issues)
+    for (const auto& iss : r->run->stats().issues)
         REQUIRE(iss.level != IssueLevel::error);
 }
 
@@ -1305,18 +1265,18 @@ TEST_CASE("fe47 original: corrupt residue stays failed but diagnosable", "[integ
     // failure must carry the two guard warnings naming the corrupt object.
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/fe47c91147985294.3mf", "fe47_original");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->any_error());
-    REQUIRE(r->engine->exit_code() == 6);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->any_error());
+    REQUIRE(r->run->exit_code() == 6);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
     // The genuinely-outside residue still reports the build-volume error.
-    REQUIRE(has_plate_issue(r->engine->stats(), 0, "BUILD_VOLUME_FULLY_OUTSIDE", IssueLevel::error));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "BUILD_VOLUME_FULLY_OUTSIDE", IssueLevel::error));
 
     // The diagnostic contract (old code: the error above was the ONLY signal):
     // both guards fire and attribute the corrupt object.
-    REQUIRE(has_global_issue(r->engine->stats(), "INSTANCE_OFFSET_NON_FINITE", IssueLevel::warning));
-    REQUIRE(has_global_issue(r->engine->stats(), "OBJECT_Z_RANGE_INVALID", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "INSTANCE_OFFSET_NON_FINITE", IssueLevel::warning));
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "OBJECT_Z_RANGE_INVALID", IssueLevel::warning));
 }
 
 // ============================================================================
@@ -1357,13 +1317,13 @@ TEST_CASE("Tool-height outside via custom G-code: unattributable, single issue",
 {
     auto r = run_full(ORCA_TEST_FIXTURE_DIR "/tool_height_custom_gcode_above.3mf", "tool_height_custom");
 
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 7);
-    REQUIRE(r->engine->stats().exit_code == 7);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 7);
+    REQUIRE(r->run->stats().exit_code == 7);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    const auto& p = r->engine->stats().plates[0];
+    REQUIRE(r->run->stats().plates.size() == 1);
+    const auto& p = r->run->stats().plates[0];
     REQUIRE_FALSE(p.success);
 
     int height_issues = 0;
@@ -1425,13 +1385,13 @@ TEST_CASE("Tool-ordering DP overflow: 32-extruder palette model completes honest
     // No crash IS the regression guard; everything below pins the honest
     // failure shape (rc=7 keep-failed semantics: JSON failure, no published
     // output_file even though a debug gcode.3mf may exist).
-    REQUIRE_FALSE(r->engine->stats().success);
-    REQUIRE(r->engine->exit_code() == 7);
-    REQUIRE(r->engine->stats().exit_code == 7);
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 7);
+    REQUIRE(r->run->stats().exit_code == 7);
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
 
-    REQUIRE(r->engine->stats().plates.size() == 1);
-    const auto& p = r->engine->stats().plates[0];
+    REQUIRE(r->run->stats().plates.size() == 1);
+    const auto& p = r->run->stats().plates[0];
     REQUIRE_FALSE(p.success);
 
     // No runtime filament-count lock here: condemned plates serialize only

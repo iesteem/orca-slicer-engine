@@ -30,35 +30,20 @@
 #include "Types.hpp"
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
+#include "TestHelpers.hpp"
 
 using Catch::Approx;
 
-static const char* kResources = ORCA_TEST_RESOURCES;
-
 namespace {
-
-// Slice a case, return the engine for config inspection. Output to /tmp.
-EngineRun slice_case(int n)
-{
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    EngineConfig cfg;
-    cfg.input_file = std::string(ORCA_TEST_FIXTURE_DIR) + "/layer_height/case" + std::to_string(n) + ".3mf";
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = std::string("/tmp/orca_test_lh_case") + std::to_string(n);
-
-    EngineRun r;
-    r.engine = std::make_unique<SliceEngine>(cfg, r.temp_files);
-    r.engine->run();
-    return r;
-}
 
 // Assert both heights for a case. lh exact, flh within margin.
 void check_heights(int n, double exp_lh, double exp_flh)
 {
-    auto e = slice_case(n);
+    EngineRun e;
+    testutil::run_engine_on(
+        e,
+        std::string(ORCA_TEST_FIXTURE_DIR) + "/layer_height/case" + std::to_string(n) + ".3mf",
+        testutil::tmp_base("layer_height_case" + std::to_string(n)));
     REQUIRE(e->stats().success);
 
     const auto* lh = e->config().option<Slic3r::ConfigOptionFloat>("layer_height");

@@ -121,6 +121,10 @@ if(ORCA_STATIC)
         test_print_sequence.cpp
         test_c_api.cpp
         test_cli.cpp
+        # Shared helpers (D3/D6, 2026-12-02): run_on, issue predicates and 3MF
+        # extraction used to be copy-pasted per test file with drifting
+        # semantics; the fixed /tmp paths likewise collided across processes.
+        TestHelpers.cpp
         ${CMAKE_SOURCE_DIR}/src/SliceEngine.cpp
         ${CMAKE_SOURCE_DIR}/src/SliceEngineLoad.cpp
         ${CMAKE_SOURCE_DIR}/src/SliceEnginePresets.cpp

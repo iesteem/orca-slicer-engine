@@ -23,37 +23,9 @@
 #include "Types.hpp"                   // IssueLevel, EXIT_PREPROCESS_ERROR
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
-
-// Run the full pipeline on a fixture, writing output to a per-tag path under
-// /tmp so successful slices do not drop gcode byproducts into the fixtures dir.
-EngineRun run_on(const std::string& input_file, const char* tag)
-{
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = std::string("/tmp/orca_test_filament_") + tag;
-
-    EngineRun r;
-    r.engine = std::make_unique<SliceEngine>(cfg, r.temp_files);
-    r.engine->run();
-    return r;
-}
-
-bool has_error_issue(const SliceOutputStats& s, const std::string& code)
-{
-    for (const auto& iss : s.issues)
-        if (iss.code == code && iss.level == IssueLevel::error)
-            return true;
-    return false;
-}
 
 bool has_any_filament_substituted(const SliceOutputStats& s)
 {
@@ -70,11 +42,14 @@ TEST_CASE("Unrecognized filament preset fails with FILAMENT_UNKNOWN", "[integrat
 {
     // Fixture: "耗材类型不支持，切片失败" — uses "Fiberlogy Basic PP", which is
     // not a known preset. The engine cannot substitute it and fails.
-    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/filament/unsupported_type_fail.3mf", "unsupported");
+    EngineRun e;
+    testutil::run_engine_on(
+        e, std::string(ORCA_TEST_FIXTURE_DIR) + "/filament/unsupported_type_fail.3mf",
+        testutil::tmp_base("filament_unsupported"));
     REQUIRE_FALSE(e->stats().success);
     REQUIRE(e->any_error());
     REQUIRE(e->exit_code() == EXIT_PREPROCESS_ERROR);
-    REQUIRE(has_error_issue(e->stats(), "FILAMENT_UNKNOWN"));
+    REQUIRE(testutil::has_issue_error(e->stats(), "FILAMENT_UNKNOWN"));
 }
 
 // --- Success: known filament type, unknown vendor — substituted to official. --
@@ -83,7 +58,10 @@ TEST_CASE("Known type / unknown vendor substitutes and succeeds", "[integration]
 {
     // Fixture: "耗材类型是ABS，厂商是SUKAN不存在的，切片成功" — ABS type, unknown
     // vendor. Substituted to official preset; slices successfully.
-    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/filament/abs_unknown_vendor_ok.3mf", "abs_vendor");
+    EngineRun e;
+    testutil::run_engine_on(
+        e, std::string(ORCA_TEST_FIXTURE_DIR) + "/filament/abs_unknown_vendor_ok.3mf",
+        testutil::tmp_base("filament_abs_vendor"));
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
     REQUIRE(has_any_filament_substituted(e->stats()));
@@ -98,7 +76,10 @@ TEST_CASE("Malformed filament type substitutes and succeeds (filename divergence
     // successfully (exit 0). Filename predicted a fatal rollback failure; the
     // permissive cloud PresetRollback ([[is-compatible-not-computed]]) does not
     // reject it. Asserting the measured outcome; divergence documented here.
-    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/filament/bad_type_rollback_fail.3mf", "bad_type");
+    EngineRun e;
+    testutil::run_engine_on(
+        e, std::string(ORCA_TEST_FIXTURE_DIR) + "/filament/bad_type_rollback_fail.3mf",
+        testutil::tmp_base("filament_bad_type"));
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
     REQUIRE(has_any_filament_substituted(e->stats()));
@@ -109,7 +90,10 @@ TEST_CASE("Custom filament with no preset match substitutes and succeeds (filena
     // Fixture name: "自定义的耗材和厂商都是test...切片失败FILAMENT_ROLLBACK_FAILED".
     // MEASURED: substituted to official preset; slices successfully (exit 0).
     // Same filename/measured divergence as above — documented, not hidden.
-    auto e = run_on(std::string(ORCA_TEST_FIXTURE_DIR) + "/filament/custom_no_match_fail.3mf", "custom");
+    EngineRun e;
+    testutil::run_engine_on(
+        e, std::string(ORCA_TEST_FIXTURE_DIR) + "/filament/custom_no_match_fail.3mf",
+        testutil::tmp_base("filament_custom"));
     REQUIRE(e->stats().success);
     REQUIRE(e->exit_code() == 0);
     REQUIRE(has_any_filament_substituted(e->stats()));

@@ -39,6 +39,7 @@
 #include "Types.hpp" // EXIT_PREPROCESS_ERROR / SliceOutputStats / Issue
 #include "JsonReport.hpp" // build_statistics_json (schema anchor test)
 #include "SliceEngine.hpp" // EngineConfig (A1 default anchor)
+#include "TestHelpers.hpp" // testutil::tmp_base (per-process scratch paths, smell D6)
 
 static const char* kResources = ORCA_TEST_RESOURCES;
 // slic3r_create() expects the resources ROOT (it appends "/profiles"
@@ -73,26 +74,6 @@ uintmax_t file_size_or_zero(const std::string& p)
     return ec ? 0 : sz;
 }
 
-// Read one text entry (e.g. "Metadata/slice_info.config") from the packaged
-// .gcode.3mf. libzip is not linked into the test binary; shell out to python3
-// (available on every host that builds the engine) — or fail the test loudly
-// if either step breaks. Same pattern as test_high_flow.cpp.
-std::string extract_3mf_text(const std::string& gcode_3mf_path, const std::string& entry)
-{
-    const std::string tmp = "/tmp/orca_test_capi_extract_entry.txt";
-    boost::filesystem::remove(tmp);
-    const std::string cmd =
-        "python3 -c \"import zipfile,sys;"
-        "z=zipfile.ZipFile('" + gcode_3mf_path + "');"
-        "sys.exit(1) if '" + entry + "' not in z.namelist() else "
-        "open('" + tmp + "','wb').write(z.read('" + entry + "'))\"";
-    const int rc = std::system(cmd.c_str());
-    REQUIRE(rc == 0);
-    std::ifstream f(tmp, std::ios::binary);
-    REQUIRE(f.good());
-    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-}
-
 } // namespace
 
 // ============================================================================
@@ -122,9 +103,11 @@ TEST_CASE("C API: resources_version echoes vendor profile version on failure exi
 
     // Printer-reject fixture: run() fails fast at validate_printer_model —
     // no slicing — but still serializes stats.
+    const std::string base = testutil::tmp_base("capi_resver");
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/printer_reject/bambu_p1s.3mf",
-                          "/tmp/orca_capi_resver", R"({"log_path":"/tmp/orca_capi_resver.log"})",
+                          base.c_str(), params.c_str(),
                           stats, sizeof(stats));
     REQUIRE(rc == EXIT_PREPROCESS_ERROR);
 
@@ -139,8 +122,8 @@ TEST_CASE("C API: resources_version echoes vendor profile version on failure exi
     REQUIRE(j["exit_code"].get<int>() == rc);
     REQUIRE(j["error_code"].get<std::string>() == "PRINTER_MODEL_UNSUPPORTED");
 
-    rm("/tmp/orca_capi_resver.json");
-    rm("/tmp/orca_capi_resver.log");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -158,9 +141,10 @@ TEST_CASE("C API: plate_id > 0 rejected — engine always slices all plates", "[
     REQUIRE(ctx != nullptr);
 
     const char* params = R"({"plate_id":1,"format":"gcode"})";
+    const std::string base = testutil::tmp_base("capi_p1");
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/filement_count/distinct_per_plate.3mf",
-                          "/tmp/orca_capi_p1", params, stats, sizeof(stats));
+                          base.c_str(), params, stats, sizeof(stats));
 
     REQUIRE(rc == SLIC3R_ERR_ARGS);
 
@@ -173,8 +157,8 @@ TEST_CASE("C API: plate_id > 0 rejected — engine always slices all plates", "[
     // Rejected before the engine ran: no stats JSON and no artifacts (the
     // log sink is wired after parse_params, so no log either).
     REQUIRE(stats[0] == '\0');
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_capi_p1.gcode"));
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_capi_p1.gcode.3mf"));
+    REQUIRE_FALSE(boost::filesystem::exists(base + ".gcode"));
+    REQUIRE_FALSE(boost::filesystem::exists(base + ".gcode.3mf"));
 
     slic3r_destroy(ctx);
     restore_dirs();
@@ -191,20 +175,21 @@ TEST_CASE("C API: plate_id > 0 rejected — engine always slices all plates", "[
 
 TEST_CASE("C API: missing presets fails cleanly; deprecated skip_preset_substitution key ignored (P-09)", "[integration][capi][presets]")
 {
-    const std::string empty_res = "/tmp/orca_capi_empty_res";
+    const std::string empty_res = testutil::tmp_base("capi_empty_res_p09");
     boost::system::error_code ec;
     boost::filesystem::create_directories(empty_res, ec); // stays empty: no vendor JSONs
 
     slic3r_ctx_t* ctx = slic3r_create(empty_res.c_str());
     REQUIRE(ctx != nullptr);
 
-    const char* params = R"({"skip_preset_substitution":true,"log_path":"/tmp/orca_capi_p09.log"})";
+    const std::string base = testutil::tmp_base("capi_p09");
+    const std::string params = "{\"skip_preset_substitution\":true,\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     // If the P-09 defect were present this call SIGSEGVs and the whole test
     // binary dies; the REQUIREs below simply never run. Surviving to assert
     // rc==6 is the regression contract. An unknown JSON key that is NOT
     // silently ignored would surface as SLIC3R_ERR_ARGS here.
-    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE, "/tmp/orca_capi_p09", params, stats, sizeof(stats));
+    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE, base.c_str(), params.c_str(), stats, sizeof(stats));
 
     REQUIRE(rc == SLIC3R_ERR_PREPROCESS);
     REQUIRE(std::string(slic3r_get_error(ctx)).find("presets") != std::string::npos);
@@ -232,10 +217,10 @@ TEST_CASE("C API: missing presets fails cleanly; deprecated skip_preset_substitu
     // below). In-process consumers see this report only via stats_out.
     REQUIRE(j["exit_code"].get<int>() == rc);
     REQUIRE(j["error_code"].get<std::string>() == "PRESETS_MISSING");
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_capi_p09.json"));
+    REQUIRE_FALSE(boost::filesystem::exists(base + ".json"));
 
-    rm("/tmp/orca_capi_p09.json");
-    rm("/tmp/orca_capi_p09.log");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     boost::filesystem::remove_all(empty_res, ec);
     restore_dirs();
@@ -252,28 +237,30 @@ TEST_CASE("C API: missing presets fails cleanly; deprecated skip_preset_substitu
 
 TEST_CASE("C API: explicit json_output_path written on early failure (P-28)", "[integration][capi][presets]")
 {
-    const std::string empty_res = "/tmp/orca_capi_empty_res";
+    const std::string empty_res = testutil::tmp_base("capi_empty_res_p28");
     boost::system::error_code ec;
     boost::filesystem::create_directories(empty_res, ec); // stays empty: no vendor JSONs
 
-    // Pre-clean: a stale file from a previous run would make the exists()
-    // assertion pass vacuously (test-artifact-stale-trap).
-    rm("/tmp/orca_capi_p28j.json");
-    rm("/tmp/orca_capi_p28j.log");
+    const std::string base = testutil::tmp_base("capi_p28j");
+    // Defensive pre-clean: the base is process-unique, so no cross-run file
+    // can exist; this keeps exists() judging this run if it is re-executed.
+    rm(base + ".json");
+    rm(base + ".log");
 
     slic3r_ctx_t* ctx = slic3r_create(empty_res.c_str());
     REQUIRE(ctx != nullptr);
 
-    const char* params = R"({"json_output_path":"/tmp/orca_capi_p28j","log_path":"/tmp/orca_capi_p28j.log"})";
+    const std::string params =
+        "{\"json_output_path\":\"" + base + "\",\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
-    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE, "/tmp/orca_capi_p28j", params, stats, sizeof(stats));
+    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE, base.c_str(), params.c_str(), stats, sizeof(stats));
 
     REQUIRE(rc == SLIC3R_ERR_PREPROCESS);
     REQUIRE(std::string(slic3r_get_error(ctx)).find("presets") != std::string::npos);
 
     // The file channel now carries the same report stats_out does.
-    REQUIRE(boost::filesystem::exists("/tmp/orca_capi_p28j.json"));
-    std::ifstream ifs("/tmp/orca_capi_p28j.json");
+    REQUIRE(boost::filesystem::exists(base + ".json"));
+    std::ifstream ifs(base + ".json");
     auto jf = nlohmann::json::parse(ifs);
     REQUIRE(jf["exit_code"].get<int>() == rc);
     REQUIRE(jf["error_code"].get<std::string>() == "PRESETS_MISSING");
@@ -281,8 +268,8 @@ TEST_CASE("C API: explicit json_output_path written on early failure (P-28)", "[
     // output_file_path : "") — the engine never resolved one here.
     REQUIRE(jf["print_info_total"].value("output_file", std::string("sentinel")) == "");
 
-    rm("/tmp/orca_capi_p28j.json");
-    rm("/tmp/orca_capi_p28j.log");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     boost::filesystem::remove_all(empty_res, ec);
     restore_dirs();
@@ -299,7 +286,8 @@ TEST_CASE("C API: negative plate_id rejected as args error", "[integration][capi
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
-    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE, "/tmp/orca_capi_v1",
+    const std::string base = testutil::tmp_base("capi_v1");
+    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE, base.c_str(),
                           R"({"plate_id":-1})", nullptr, 0);
     REQUIRE(rc == SLIC3R_ERR_ARGS);
     REQUIRE(std::string(slic3r_get_error(ctx)).find("plate_id") != std::string::npos);
@@ -335,11 +323,12 @@ TEST_CASE("C API: negative timeout_seconds and max_size_mb rejected as args erro
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
-    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, "/tmp/orca_capi_v3",
+    const std::string base = testutil::tmp_base("capi_v3");
+    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, base.c_str(),
                          R"({"timeout_seconds":-5})", nullptr, 0) == SLIC3R_ERR_ARGS);
     REQUIRE(std::string(slic3r_get_error(ctx)).find("timeout") != std::string::npos);
 
-    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, "/tmp/orca_capi_v3",
+    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, base.c_str(),
                          R"({"max_size_mb":-2})", nullptr, 0) == SLIC3R_ERR_ARGS);
     REQUIRE(std::string(slic3r_get_error(ctx)).find("max_size_mb") != std::string::npos);
 
@@ -360,24 +349,25 @@ TEST_CASE("C API: 3-byte plate thumbnail rejected by size guard, slice still suc
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
-    const char* params = R"({"log_path":"/tmp/orca_capi_thumb.log"})";
+    const std::string base = testutil::tmp_base("capi_thumb");
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/thumbnail_short_png.3mf",
-                          "/tmp/orca_capi_thumb", params, stats, sizeof(stats));
+                          base.c_str(), params.c_str(), stats, sizeof(stats));
 
     // Thumbnail decode is best-effort: the slice itself must succeed.
     REQUIRE(rc == SLIC3R_OK);
 
-    const std::string log = read_file("/tmp/orca_capi_thumb.log");
+    const std::string log = read_file(base + ".log");
     // The short file must be caught by the size guard...
     REQUIRE(log.find("bad size") != std::string::npos);
     // ...NOT by the magic guard, which reads file_bytes[0..7] OOB on a <8 byte
     // buffer.
     REQUIRE(log.find("bad PNG magic") == std::string::npos);
 
-    rm("/tmp/orca_capi_thumb.gcode.3mf");
-    rm("/tmp/orca_capi_thumb.json");
-    rm("/tmp/orca_capi_thumb.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -412,9 +402,11 @@ TEST_CASE("C API: support_free true when no support is extruded", "[integration]
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
+    const std::string base = testutil::tmp_base("capi_sup_off");
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/geom_above_bed_ok.3mf",
-                          "/tmp/orca_capi_sup_off", R"({"log_path":"/tmp/orca_capi_sup_off.log"})", stats, sizeof(stats));
+                          base.c_str(), params.c_str(), stats, sizeof(stats));
     REQUIRE(rc == SLIC3R_OK);
 
     auto j = nlohmann::json::parse(stats);
@@ -423,9 +415,9 @@ TEST_CASE("C API: support_free true when no support is extruded", "[integration]
     REQUIRE(j["print_info_total"]["support_free"].get<bool>() == true);
     REQUIRE(j["plates"][0]["support_free"].get<bool>() == true);
 
-    rm("/tmp/orca_capi_sup_off.gcode.3mf");
-    rm("/tmp/orca_capi_sup_off.json");
-    rm("/tmp/orca_capi_sup_off.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -442,10 +434,12 @@ TEST_CASE("C API: enable_support on self-supporting cube leaves support_free tru
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
-    rm("/tmp/orca_capi_sup_on.gcode.3mf"); // artifact assertion below: pre-clean (stale-path trap)
+    const std::string base = testutil::tmp_base("capi_sup_on");
+    rm(base + ".gcode.3mf"); // artifact assertion below: pre-clean (stale-path trap)
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/geom_above_bed_support_on.3mf",
-                          "/tmp/orca_capi_sup_on", R"({"log_path":"/tmp/orca_capi_sup_on.log"})", stats, sizeof(stats));
+                          base.c_str(), params.c_str(), stats, sizeof(stats));
     REQUIRE(rc == SLIC3R_OK);
 
     auto j = nlohmann::json::parse(stats);
@@ -456,12 +450,12 @@ TEST_CASE("C API: enable_support on self-supporting cube leaves support_free tru
     // P-25 anchor: 3MF plate metadata is gcode-actual, not the config layer.
     // Fails if the relay ever reverts to result.support_used (config).
     const std::string slice_info =
-        extract_3mf_text("/tmp/orca_capi_sup_on.gcode.3mf", "Metadata/slice_info.config");
+        testutil::extract_3mf_entry(base + ".gcode.3mf", "Metadata/slice_info.config");
     REQUIRE(slice_info.find("key=\"support_used\" value=\"false\"") != std::string::npos);
 
-    rm("/tmp/orca_capi_sup_on.gcode.3mf");
-    rm("/tmp/orca_capi_sup_on.json");
-    rm("/tmp/orca_capi_sup_on.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -477,10 +471,12 @@ TEST_CASE("C API: overhang geometry that generates support flips support_free fa
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
-    rm("/tmp/orca_capi_sup_gen.gcode.3mf"); // artifact assertion below: pre-clean (stale-path trap)
+    const std::string base = testutil::tmp_base("capi_sup_gen");
+    rm(base + ".gcode.3mf"); // artifact assertion below: pre-clean (stale-path trap)
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/geom_overhang_support_generated.3mf",
-                          "/tmp/orca_capi_sup_gen", R"({"log_path":"/tmp/orca_capi_sup_gen.log"})", stats, sizeof(stats));
+                          base.c_str(), params.c_str(), stats, sizeof(stats));
     REQUIRE(rc == SLIC3R_OK);
 
     auto j = nlohmann::json::parse(stats);
@@ -490,12 +486,12 @@ TEST_CASE("C API: overhang geometry that generates support flips support_free fa
 
     // P-25 anchor: real generation must also relay into the 3MF metadata.
     const std::string slice_info =
-        extract_3mf_text("/tmp/orca_capi_sup_gen.gcode.3mf", "Metadata/slice_info.config");
+        testutil::extract_3mf_entry(base + ".gcode.3mf", "Metadata/slice_info.config");
     REQUIRE(slice_info.find("key=\"support_used\" value=\"true\"") != std::string::npos);
 
-    rm("/tmp/orca_capi_sup_gen.gcode.3mf");
-    rm("/tmp/orca_capi_sup_gen.json");
-    rm("/tmp/orca_capi_sup_gen.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -504,22 +500,23 @@ TEST_CASE("C API: support_free absent when slice fails", "[integration][capi][su
 {
     // PRESETS_MISSING fails the run before any plate is sliced; the global
     // flag must be omitted entirely rather than defaulting to a value.
-    const std::string empty_res = "/tmp/orca_capi_empty_res_sup";
+    const std::string empty_res = testutil::tmp_base("capi_empty_res_sup");
     boost::system::error_code ec;
     boost::filesystem::create_directories(empty_res, ec);
 
     slic3r_ctx_t* ctx = slic3r_create(empty_res.c_str());
     REQUIRE(ctx != nullptr);
 
+    const std::string base = testutil::tmp_base("capi_sup_fail");
     char stats[32768] = {0};
-    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE, "/tmp/orca_capi_sup_fail", "{}", stats, sizeof(stats));
+    int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE, base.c_str(), "{}", stats, sizeof(stats));
     REQUIRE(rc == SLIC3R_ERR_PREPROCESS);
 
     auto j = nlohmann::json::parse(stats);
     REQUIRE_FALSE(j["success"].get<bool>());
     REQUIRE_FALSE(j["print_info_total"].contains("support_free"));
 
-    rm("/tmp/orca_capi_sup_fail.json");
+    rm(base + ".json");
     slic3r_destroy(ctx);
     boost::filesystem::remove_all(empty_res, ec);
     restore_dirs();
@@ -550,7 +547,7 @@ TEST_CASE("C API: real-world boat pair + cube pin gcode-actual support verdict",
 
         std::string name = std::strrchr(c.fixture, '/') + 1; // "boat_support_off.3mf"
         name.resize(name.find('.'));                          // "boat_support_off"
-        const std::string stem = "/tmp/orca_capi_sup_real_" + name;
+        const std::string stem = testutil::tmp_base("capi_sup_real_" + name);
         for (const char* ext : {".gcode.3mf", ".json", ".log"})
             rm(stem + ext); // pre-clean: artifact assertions below (stale-path trap)
         const std::string opts = "{\"log_path\":\"" + stem + ".log\"}";
@@ -568,7 +565,7 @@ TEST_CASE("C API: real-world boat pair + cube pin gcode-actual support verdict",
         // P-25 dual-source anchor: the packaged 3MF metadata carries the SAME
         // gcode-actual verdict as the JSON flag.
         const std::string slice_info =
-            extract_3mf_text(stem + ".gcode.3mf", "Metadata/slice_info.config");
+            testutil::extract_3mf_entry(stem + ".gcode.3mf", "Metadata/slice_info.config");
         REQUIRE(slice_info.find(std::string("key=\"support_used\" value=\"") + c.expect_used + "\"")
                 != std::string::npos);
 
@@ -602,9 +599,11 @@ TEST_CASE("C API: mixed_filament_used true when a virtual slot is referenced", "
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
+    const std::string base = testutil::tmp_base("capi_mix_used");
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/mixed_filament_used.3mf",
-                          "/tmp/orca_capi_mix_used", R"({"log_path":"/tmp/orca_capi_mix_used.log"})", stats, sizeof(stats));
+                          base.c_str(), params.c_str(), stats, sizeof(stats));
     REQUIRE(rc == SLIC3R_OK);
 
     auto j = nlohmann::json::parse(stats);
@@ -614,9 +613,9 @@ TEST_CASE("C API: mixed_filament_used true when a virtual slot is referenced", "
     // carries filament (mixed slot 5 = gradient of physical 1/2/4 etc.).
     REQUIRE(j["plates"][0]["filaments"].size() > 1);
 
-    rm("/tmp/orca_capi_mix_used.gcode.3mf");
-    rm("/tmp/orca_capi_mix_used.json");
-    rm("/tmp/orca_capi_mix_used.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -629,18 +628,20 @@ TEST_CASE("C API: mixed_filament_used false when defined but never referenced", 
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
+    const std::string base = testutil::tmp_base("capi_mix_unused");
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/mixed_filament_defined_unused.3mf",
-                          "/tmp/orca_capi_mix_unused", R"({"log_path":"/tmp/orca_capi_mix_unused.log"})", stats, sizeof(stats));
+                          base.c_str(), params.c_str(), stats, sizeof(stats));
     REQUIRE(rc == SLIC3R_OK);
 
     auto j = nlohmann::json::parse(stats);
     REQUIRE(j["success"].get<bool>());
     REQUIRE(j["print_info_total"]["mixed_filament_used"].get<bool>() == false);
 
-    rm("/tmp/orca_capi_mix_unused.gcode.3mf");
-    rm("/tmp/orca_capi_mix_unused.json");
-    rm("/tmp/orca_capi_mix_unused.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -694,9 +695,11 @@ TEST_CASE("C API: mixed_filament_used is OR-aggregated across plates", "[integra
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
+    const std::string base = testutil::tmp_base("capi_mix_twoplate");
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/mixed_filament_two_plate.3mf",
-                          "/tmp/orca_capi_mix_twoplate", R"({"log_path":"/tmp/orca_capi_mix_twoplate.log"})", stats, sizeof(stats));
+                          base.c_str(), params.c_str(), stats, sizeof(stats));
     REQUIRE(rc == SLIC3R_OK);
 
     auto j = nlohmann::json::parse(stats);
@@ -713,9 +716,9 @@ TEST_CASE("C API: mixed_filament_used is OR-aggregated across plates", "[integra
     // Plate 2: pure physical — a single slot.
     REQUIRE(j["plates"][1]["filaments"].size() == 1);
 
-    rm("/tmp/orca_capi_mix_twoplate.gcode.3mf");
-    rm("/tmp/orca_capi_mix_twoplate.json");
-    rm("/tmp/orca_capi_mix_twoplate.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -732,34 +735,47 @@ TEST_CASE("C API: second slice does not grow the first slice's log (sink leak)",
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
-    const char* p1 = R"({"log_path":"/tmp/orca_capi_sink1.log"})";
-    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, "/tmp/orca_capi_sink1", p1, nullptr, 0) == SLIC3R_OK);
+    const std::string sink1 = testutil::tmp_base("capi_sink1");
+    const std::string sink2 = testutil::tmp_base("capi_sink2");
+    const std::string p1 = "{\"log_path\":\"" + sink1 + ".log\"}";
+    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, sink1.c_str(), p1.c_str(), nullptr, 0) == SLIC3R_OK);
     // libslic3r's async task thread emits trailing records (remove_backup
     // etc.) for a few ms AFTER slic3r_slice returns. Poll until the file is
     // quiet before taking the baseline, otherwise those delayed lines get
     // misread as second-slice leakage.
-    uintmax_t size_after_first = file_size_or_zero("/tmp/orca_capi_sink1.log");
+    uintmax_t size_after_first = file_size_or_zero(sink1 + ".log");
     REQUIRE(size_after_first > 0);
-    for (int i = 0; i < 40; ++i) // up to ~2s
+    // Stability = five CONSECUTIVE quiet 100 ms samples (smell D7): a single
+    // equal sample can fall inside a >50 ms gap between async trailing
+    // records, taking an unstable baseline so the next delayed record is
+    // misread as second-slice leakage. Up to ~5 s total.
+    int quiet_samples = 0;
+    for (int i = 0; i < 50 && quiet_samples < 5; ++i)
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        uintmax_t now = file_size_or_zero("/tmp/orca_capi_sink1.log");
-        if (now == size_after_first) break;
-        size_after_first = now;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const uintmax_t now = file_size_or_zero(sink1 + ".log");
+        if (now == size_after_first)
+            ++quiet_samples;
+        else
+        {
+            quiet_samples = 0;
+            size_after_first = now;
+        }
     }
+    REQUIRE(quiet_samples == 5);
 
-    const char* p2 = R"({"log_path":"/tmp/orca_capi_sink2.log"})";
-    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, "/tmp/orca_capi_sink2", p2, nullptr, 0) == SLIC3R_OK);
-    REQUIRE(file_size_or_zero("/tmp/orca_capi_sink2.log") > 0);
+    const std::string p2 = "{\"log_path\":\"" + sink2 + ".log\"}";
+    REQUIRE(slic3r_slice(ctx, ORCA_TEST_FIXTURE, sink2.c_str(), p2.c_str(), nullptr, 0) == SLIC3R_OK);
+    REQUIRE(file_size_or_zero(sink2 + ".log") > 0);
 
     // The first log must not receive the second slice's entries.
-    REQUIRE(file_size_or_zero("/tmp/orca_capi_sink1.log") == size_after_first);
+    REQUIRE(file_size_or_zero(sink1 + ".log") == size_after_first);
 
-    for (const char* tag : {"sink1", "sink2"})
+    for (const std::string& stem : {sink1, sink2})
     {
-        rm(std::string("/tmp/orca_capi_") + tag + ".gcode.3mf");
-        rm(std::string("/tmp/orca_capi_") + tag + ".json");
-        rm(std::string("/tmp/orca_capi_") + tag + ".log");
+        rm(stem + ".gcode.3mf");
+        rm(stem + ".json");
+        rm(stem + ".log");
     }
     slic3r_destroy(ctx);
     restore_dirs();
@@ -792,9 +808,11 @@ TEST_CASE("C API: exit_code 0 and empty error_code on success", "[integration][c
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
+    const std::string base = testutil::tmp_base("capi_ec_ok");
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/mixed_filament_defined_unused.3mf",
-                          "/tmp/orca_capi_ec_ok", R"({"log_path":"/tmp/orca_capi_ec_ok.log"})", stats, sizeof(stats));
+                          base.c_str(), params.c_str(), stats, sizeof(stats));
     REQUIRE(rc == SLIC3R_OK);
 
     auto j = nlohmann::json::parse(stats);
@@ -803,9 +821,9 @@ TEST_CASE("C API: exit_code 0 and empty error_code on success", "[integration][c
     REQUIRE(j["exit_code"].get<int>() == 0);
     REQUIRE(j["error_code"].get<std::string>().empty());
 
-    rm("/tmp/orca_capi_ec_ok.gcode.3mf");
-    rm("/tmp/orca_capi_ec_ok.json");
-    rm("/tmp/orca_capi_ec_ok.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -819,14 +837,16 @@ TEST_CASE("C API: mixed-outcome failure carries ratcheted exit_code 7 into the f
     // Ratchet proof: the failed plate later stamps 6, but TOOLPATH_OUTSIDE
     // already stamped 7 — the JSON must keep 7, not silently downgrade to the
     // code the issue list alone would suggest.
-    rm("/tmp/orca_capi_ec_mixed.json"); // on-disk assertion below: pre-clean (stale-path trap)
-    rm("/tmp/orca_capi_ec_mixed.gcode.3mf"); // contract pin below: pre-clean likewise
+    const std::string base = testutil::tmp_base("capi_ec_mixed");
+    rm(base + ".json"); // on-disk assertion below: pre-clean (stale-path trap)
+    rm(base + ".gcode.3mf"); // contract pin below: pre-clean likewise
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/toolpath_outside_mixed_7855.3mf",
-                          "/tmp/orca_capi_ec_mixed", R"({"log_path":"/tmp/orca_capi_ec_mixed.log"})", stats, sizeof(stats));
+                          base.c_str(), params.c_str(), stats, sizeof(stats));
     REQUIRE(rc == 7);
 
     auto j = nlohmann::json::parse(stats);
@@ -841,17 +861,17 @@ TEST_CASE("C API: mixed-outcome failure carries ratcheted exit_code 7 into the f
     // (all-or-nothing, P-05) and output_file stays "" — the debug escape
     // hatch keep_failed_gcode3mf (params key) is opt-in and asserted in its
     // own test; without it nothing may appear on disk.
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_capi_ec_mixed.gcode.3mf"));
+    REQUIRE_FALSE(boost::filesystem::exists(base + ".gcode.3mf"));
     REQUIRE(j["print_info_total"]["output_file"].get<std::string>().empty());
 
     // On-disk channel: the report file must exist and carry the same verdict.
-    REQUIRE(boost::filesystem::exists("/tmp/orca_capi_ec_mixed.json"));
-    auto jf = nlohmann::json::parse(read_file("/tmp/orca_capi_ec_mixed.json"));
+    REQUIRE(boost::filesystem::exists(base + ".json"));
+    auto jf = nlohmann::json::parse(read_file(base + ".json"));
     REQUIRE(jf["exit_code"].get<int>() == rc);
     REQUIRE(jf["error_code"].get<std::string>() == j["error_code"].get<std::string>());
 
-    rm("/tmp/orca_capi_ec_mixed.json");
-    rm("/tmp/orca_capi_ec_mixed.log");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -868,14 +888,16 @@ TEST_CASE("C API: error_code aggregates error and serious_warning codes across p
     // fail this), no dedup semantics left to future drift, and warning-level
     // issues (PRINTER/FILAMENT/PROCESS_SUBSTITUTED, PRINT_VALIDATE_WARNING)
     // excluded — exact-equality leaves no room for a stray inclusion.
-    rm("/tmp/orca_capi_ec_agg.json"); // stale-path trap
-    rm("/tmp/orca_capi_ec_agg.gcode.3mf"); // contract pin below: pre-clean likewise
+    const std::string base = testutil::tmp_base("capi_ec_agg");
+    rm(base + ".json"); // stale-path trap
+    rm(base + ".gcode.3mf"); // contract pin below: pre-clean likewise
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
+    const std::string params = "{\"log_path\":\"" + base + ".log\"}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/multi_error_aggregation_cube.3mf",
-                          "/tmp/orca_capi_ec_agg", R"({"log_path":"/tmp/orca_capi_ec_agg.log"})", stats, sizeof(stats));
+                          base.c_str(), params.c_str(), stats, sizeof(stats));
     // TOOLPATH_CONFLICT stamps EXIT_POSTPROCESS_ERROR (7); the ratchet keeps
     // it above the plates' 6-stamps.
     REQUIRE(rc == 7);
@@ -887,12 +909,12 @@ TEST_CASE("C API: error_code aggregates error and serious_warning codes across p
 
     // Contract pin (2026-10-20): default rc=7 suppresses the artifact
     // (conflict-driven rc=7 included); the debug hatch is opt-in only.
-    REQUIRE_FALSE(boost::filesystem::exists("/tmp/orca_capi_ec_agg.gcode.3mf"));
+    REQUIRE_FALSE(boost::filesystem::exists(base + ".gcode.3mf"));
     REQUIRE(j["print_info_total"]["output_file"].get<std::string>().empty());
 
-    rm("/tmp/orca_capi_ec_agg.gcode.3mf");
-    rm("/tmp/orca_capi_ec_agg.json");
-    rm("/tmp/orca_capi_ec_agg.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }
@@ -906,15 +928,17 @@ TEST_CASE("C API: keep_failed_gcode3mf debug hatch packages rc-7 artifact, contr
     // advertises the artifact) — while the gcode.3mf lands on disk for
     // toolpath inspection (TOOLPATH_OUTSIDE forensics). Flag-off suppression
     // of this very fixture is pinned by the mixed-outcome case above.
-    rm("/tmp/orca_capi_ec_keep.json");      // stale-path trap
-    rm("/tmp/orca_capi_ec_keep.gcode.3mf"); // artifact assertion below: pre-clean likewise
+    const std::string base = testutil::tmp_base("capi_ec_keep");
+    rm(base + ".json");      // stale-path trap
+    rm(base + ".gcode.3mf"); // artifact assertion below: pre-clean likewise
     slic3r_ctx_t* ctx = slic3r_create(kResourcesRoot);
     REQUIRE(ctx != nullptr);
 
+    const std::string params =
+        "{\"log_path\":\"" + base + ".log\",\"keep_failed_gcode3mf\":true}";
     char stats[32768] = {0};
     int rc = slic3r_slice(ctx, ORCA_TEST_FIXTURE_DIR "/toolpath_outside_mixed_7855.3mf",
-                          "/tmp/orca_capi_ec_keep",
-                          R"({"log_path":"/tmp/orca_capi_ec_keep.log","keep_failed_gcode3mf":true})",
+                          base.c_str(), params.c_str(),
                           stats, sizeof(stats));
     REQUIRE(rc == 7);
 
@@ -925,11 +949,11 @@ TEST_CASE("C API: keep_failed_gcode3mf debug hatch packages rc-7 artifact, contr
     // Contract neutrality: forensics, not delivery.
     REQUIRE(j["print_info_total"]["output_file"].get<std::string>().empty());
     // The debug artifact itself, on disk.
-    REQUIRE(boost::filesystem::exists("/tmp/orca_capi_ec_keep.gcode.3mf"));
+    REQUIRE(boost::filesystem::exists(base + ".gcode.3mf"));
 
-    rm("/tmp/orca_capi_ec_keep.gcode.3mf");
-    rm("/tmp/orca_capi_ec_keep.json");
-    rm("/tmp/orca_capi_ec_keep.log");
+    rm(base + ".gcode.3mf");
+    rm(base + ".json");
+    rm(base + ".log");
     slic3r_destroy(ctx);
     restore_dirs();
 }

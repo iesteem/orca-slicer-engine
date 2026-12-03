@@ -7,9 +7,10 @@
  * with the expected per-plate extruder set, so a regression that breaks
  * multi-color slicing surfaces here.
  *
- * Outcomes measured 2026-08-07: all five small fixtures slice successfully
- * (exit 0), no error/serious_warning issues, with extruder sets matching each
- * model's color structure.
+ * Outcomes measured 2026-08-07: the four fixtures exercised below slice
+ * successfully (exit 0), no error/serious_warning issues, with extruder sets
+ * matching each model's color structure. (The unused pen_holder.3mf was
+ * removed with the other zero-reference fixtures on 2026-12-02.)
  * Tag: [integration][accuracy].
  */
 
@@ -25,27 +26,9 @@
 #include "Types.hpp"
 #include "SliceEngine.hpp"
 #include "TestEngineRun.hpp"
-
-static const char* kResources = ORCA_TEST_RESOURCES;
+#include "TestHelpers.hpp"
 
 namespace {
-
-EngineRun run_on(const std::string& input_file, const char* tag)
-{
-    Slic3r::set_resources_dir(kResources);
-    Slic3r::set_data_dir(kResources);
-
-    EngineConfig cfg;
-    cfg.input_file = input_file;
-    cfg.max_size_mb = 0;
-    cfg.temp_dir = "/tmp";
-    cfg.output_base = std::string("/tmp/orca_test_acc_") + tag;
-
-    EngineRun r;
-    r.engine = std::make_unique<SliceEngine>(cfg, r.temp_files);
-    r.engine->run();
-    return r;
-}
 
 std::set<int> used_extruders(const SliceOutputStats::PlateStats& ps)
 {
@@ -80,11 +63,15 @@ std::string fixture(const char* name)
 
 TEST_CASE("Single-color models slice correctly", "[integration][accuracy]")
 {
-    auto bug = run_on(fixture("bug_hotel.3mf"), "bug");
+    EngineRun bug;
+    testutil::run_engine_on(bug, fixture("bug_hotel.3mf"),
+                            testutil::tmp_base("accuracy_bug"));
     assert_healthy(*bug);
     REQUIRE(used_extruders(bug->stats().plates[0]) == std::set<int>{0});
 
-    auto hinge = run_on(fixture("bistable_hinge.3mf"), "hinge");
+    EngineRun hinge;
+    testutil::run_engine_on(hinge, fixture("bistable_hinge.3mf"),
+                            testutil::tmp_base("accuracy_hinge"));
     assert_healthy(*hinge);
     REQUIRE(used_extruders(hinge->stats().plates[0]) == std::set<int>{0});
 }
@@ -92,7 +79,9 @@ TEST_CASE("Single-color models slice correctly", "[integration][accuracy]")
 TEST_CASE("Multi-plate model: per-plate extruder sets correct", "[integration][accuracy]")
 {
     // bird_house: 3 plates — single(0), single(1), dual(0,1).
-    auto e = run_on(fixture("bird_house.3mf"), "bird");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("bird_house.3mf"),
+                            testutil::tmp_base("accuracy_bird"));
     assert_healthy(*e);
     REQUIRE(e->stats().plates.size() == 3);
     REQUIRE(used_extruders(e->stats().plates[0]) == std::set<int>{0});
@@ -103,7 +92,9 @@ TEST_CASE("Multi-plate model: per-plate extruder sets correct", "[integration][a
 TEST_CASE("Multi-color AMS plate slices correctly", "[integration][accuracy]")
 {
     // plant_pot: plate 1 uses three extruders (0,1,2) — a real AMS multi-color plate.
-    auto e = run_on(fixture("plant_pot.3mf"), "plant");
+    EngineRun e;
+    testutil::run_engine_on(e, fixture("plant_pot.3mf"),
+                            testutil::tmp_base("accuracy_plant"));
     assert_healthy(*e);
     REQUIRE(e->stats().plates.size() == 2);
     REQUIRE(used_extruders(e->stats().plates[1]) == std::set<int>({0, 1, 2}));
