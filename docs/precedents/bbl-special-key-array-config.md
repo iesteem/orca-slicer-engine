@@ -79,3 +79,27 @@ v2.2.1 与 HEAD 一致）复测：本 fixture rc=6 且 JSON 落盘
 教训（已入 P-14）：结论入判例前，凡涉"某修复行为缺失"，先重建并
 `--list-tests` 核对新用例在场，再定性"回归"。（本机陈旧对象混链第
 三次，见 P-14 案例 list。）
+
+## 2026-11-30 新实证：`instantiation` 键数组化（U1.3mf，上游 OrcaSlicer 2.2 写盘）
+
+**受影响键集合扩大**——本判例原记录 `setting_id`/`filament_id`；今日
+生产原件 `/home/joyx/Downloads/U1.3mf`（23KB，md5
+`7c448e07534bf0e63f7e9faacb9d45ae`，3dmodel.model 自报
+Application=OrcaSlicer，创建日 2026-11-23）把 **`instantiation`** 写成
+4 元素数组（`["true"×4]`，多挤出机每槽一份）。同一失败链逐字复现：
+`type must be string, but is array` → 整配置弃载 → rc=6 误报
+"Printer model is missing"（`printer_model="Snapmaker U1"` 完好）。
+
+- 行号漂移：特殊键 `emplace` 分支现位于 fork `Config.cpp:884-885`
+  （2026-10-28 记录时为 872-876；引用时按当日 fork 校准）。
+- **第三路独立实证**（路径 C）：`instantiation` 降为标量 `"true"`、
+  其余键原样重打包 → 同引擎 rc=0（1 盘 191.34g / 60266.53mm /
+  06:06:09 / 1250 层）。根因链第三次闭合。
+- **对修复方案的影响**：原方案"取首元素"对同值数组成立；但
+  `instantiation` 语义是每槽布尔，若数组值**混布**（部分槽 true 部分
+  false）取首元素会改变语义——修复须先核对该键在写盘方的混布可能，
+  混布时语义需要单独定义（如 any/all/首元素，以写盘方行为为准）。
+  修复应覆盖**全部 BBL 特殊键**而非逐键打补丁（新写盘方会继续扩散
+  数组化）。
+- fixture 建议：U1.3mf 仅 23KB，可入库作第二 fixture（未入库，
+  待定；bc053c0 原例 4.6MB 已在库）。

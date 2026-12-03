@@ -48,5 +48,6 @@
 | P-33 | 温度混用检测不收集 layer_config_ranges——高度范围换高低温槽被放行（引擎有意比桌面更严，P-30 路径 A 的姊妹案） | layer-range-temp-mixing-gap.md | 已修复（2026-10-22，W2 二批问题三路径 B；上游 issue#5 族待对齐） |
 | P-34 | 病态 infill 内存爆炸：sparse infill 退化为微米级段，G-code 生成段 ~19MB/层无界增长（Faceted_Bowl_2，桌面同件 exit 2） | degenerate-infill-memory-blowup.md | 未修复（部署层缓解：cgroup/看门狗，引擎无护栏） |
 | P-35 | `_do_export` 用覆盖前 full_print_config 快照冲掉 print.config() 的耗材域 retract 覆盖（fork 376524d9a6 顺序反了）→ U1 机器 Auto 基值换层强制螺旋整圆扫出热床固件拒打；波及整个 extruder_retract 覆盖键族；S2 跟进：官方 flow-variant 段重写关闭 nil/旧值 3MF 类缺口 | gcode-export-override-clobber.md | 已修复（2026-10-23，Up 侧重排序 + 引擎告警有效值化 + S2 `overwrite_flow_variant_segment`；回显=覆盖前快照的陷阱在案） |
-| P-36 | 新版桌面端把 project_settings 的 `setting_id`/`filament_id` 写成数组 → `load_from_json` 特殊键分支隐式转 string 抛 302 → 整配置弃载 → 误报 rc=6 "Printer model is missing"（实际 printer_model 完好） | bbl-special-key-array-config.md | **未修复**（双路实证；修复方案待批；伴生 build-static 选择性陈旧观察） |
+| P-36 | 新版桌面端把 project_settings 的 `setting_id`/`filament_id` 写成数组 → `load_from_json` 特殊键分支隐式转 string 抛 302 → 整配置弃载 → 误报 rc=6 "Printer model is missing"（实际 printer_model 完好） | bbl-special-key-array-config.md | **未修复**（双路实证；修复方案待批；伴生 build-static 选择性陈旧观察；2026-11-30 `instantiation` 键数组化第三路实证追加） |
+| P-37 | 全绘制多色 2.4M 三角网格在 mmu segmentation 阶段 OOM（~350MB/s 涨至 13GB+ 被 SIGKILL，并发 ≥2 即叠加）；剥 `paint_color` 后同网格 3GB 切完；**单核钉扎多色可活**（锯齿单峰 11.6GB，15GiB 机器擦线通过） | mmu-painting-segmentation-oom.md | 未修复（A/B 实证 + gdb 栈；绕行两路已实测：单核钉扎 / 剥色；修复候选：改调多状态 get_facets 重载） |
 | — | 测试分层：锚点 vs 实现细节 | test-layering.md | 重构验收协议 |
