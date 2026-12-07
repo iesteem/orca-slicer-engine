@@ -13,8 +13,9 @@
 
 #include "Types.hpp"
 
-// Emit a structured log line via Boost.Log.
-void log_plate_message(const char* stage, const char* level, int plate, const std::string& msg);
+// Emit a structured log line via Boost.Log. plate_index is the internal 0-based
+// index; the line prints the 1-based plate number (see plate_number in Issue.hpp).
+void log_plate_message(const char* stage, const char* level, int plate_index, const std::string& msg);
 
 // Extract human-readable object name and config hint from a StringObjectException
 std::pair<std::string, std::string> format_exception_context(const Slic3r::StringObjectException& ex);

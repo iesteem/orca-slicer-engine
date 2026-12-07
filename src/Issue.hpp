@@ -35,6 +35,15 @@ struct Issue
     int layer = -1; // 0-based layer index, -1 if N/A
 };
 
+// Plate number as the JSON plate_id and the engine log state it: 1-based.
+// The internal index is 0-based (position in the plate list, and the
+// number inside the temporary plate_<index>.gcode name). JSON fields,
+// engine log lines and engine-built messages go through here so the two
+// bases cannot drift apart again, as they did when one plate was logged
+// as "Starting slicing process for plate 0" and "Slicing completed for
+// plate 1" in the same run.
+constexpr int plate_number(int plate_index) { return plate_index + 1; }
+
 // Factory functions — set sensible defaults (z_height=-1, correct level)
 inline Issue make_error(int plate_id, const std::string& code, const std::string& message,
                         const std::string& object_name = "", const std::string& suggestion = "")

@@ -388,7 +388,7 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
     const std::string& raw_path = pd.thumbnail_file;
     if (raw_path.size() < 4 ||
         raw_path.compare(raw_path.size() - 4, 4, ".png") != 0) {
-        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                 << ", path not .png";
         return;
     }
@@ -403,7 +403,7 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
     boost::system::error_code ec;
     const boost::filesystem::path resolved = boost::filesystem::canonical(raw_path, ec);
     if (ec) {
-        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                 << ", canonical failed (" << raw_path << ")";
         return;
     }
@@ -414,7 +414,7 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
     for (const char* prefix : {"/tmp/", "/var/tmp/", "/private/tmp/"})
         if (resolved_str.find(prefix) == 0) { under_temp = true; break; }
     if (!under_temp) {
-        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                 << ", path outside temp dir (" << resolved_str << ")";
         return;
     }
@@ -425,7 +425,7 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
     // out of bounds (heap OOB read).
     const boost::uintmax_t file_sz = boost::filesystem::file_size(resolved, ec);
     if (ec || file_sz < static_cast<boost::uintmax_t>(PNG_SIGNATURE_LEN) || file_sz > MAX_PNG_SIZE) {
-        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                 << ", bad size " << file_sz;
         return;
     }
@@ -435,7 +435,7 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
     // (failbit on EOF makes "!ifs" unreliable).
     std::ifstream ifs(resolved.string(), std::ios::binary);
     if (!ifs.is_open()) {
-        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                 << ", cannot open";
         return;
     }
@@ -446,7 +446,7 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
     // punning; char may alias any type, safe.
     ifs.read(reinterpret_cast<char*>(file_bytes.data()), static_cast<std::streamsize>(sz));
     if (ifs.gcount() != static_cast<std::streamsize>(sz)) {
-        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                 << ", short read";
         return;
     }
@@ -463,7 +463,7 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
         }
     }
     if (!sig_ok) {
-        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                 << ", bad PNG magic";
         return;
     }
@@ -490,7 +490,7 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
     static constexpr uint64_t MAX_PNG_PIXELS_PER_RUN    = 16ull * 1024ull * 1024ull;
 
     if (sz < 24) {
-        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                 << ", too small for IHDR";
         return;
     }
@@ -502,7 +502,7 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
     const bool is_ihdr = file_bytes[12] == 'I' && file_bytes[13] == 'H' &&
                          file_bytes[14] == 'D' && file_bytes[15] == 'R';
     if (ihdr_len != 13 || !is_ihdr) {
-        BOOST_LOG_TRIVIAL(warning) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(warning) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                    << ", first chunk is not IHDR";
         return;
     }
@@ -511,13 +511,13 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
     const uint64_t pixels = uint64_t(w) * uint64_t(h);
     if (w == 0 || h == 0 || w > MAX_PNG_DIM || h > MAX_PNG_DIM ||
         pixels > MAX_PNG_PIXELS_PER_IMAGE) {
-        BOOST_LOG_TRIVIAL(warning) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(warning) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                    << ", dimensions " << w << "x" << h
                                    << " exceed per-image budget";
         return;
     }
     if (cumulative_pixels + pixels > MAX_PNG_PIXELS_PER_RUN) {
-        BOOST_LOG_TRIVIAL(warning) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(warning) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                    << ", dimensions " << w << "x" << h
                                    << " exceed cumulative run budget ("
                                    << cumulative_pixels << " px already decoded)";
@@ -529,12 +529,12 @@ static void decode_one_plate_thumbnail(PlateData& pd, uint64_t& cumulative_pixel
     Slic3r::png::ReadBuf buf{file_bytes.data(), file_bytes.size()};
     Slic3r::png::ImageColorscale img;
     if (!Slic3r::png::decode_colored_png(buf, img)) {
-        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << pd.plate_index
+        BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: skip plate " << plate_number(pd.plate_index)
                                 << ", PNG decode failed";
         return;
     }
 
-    BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: success plate " << pd.plate_index
+    BOOST_LOG_TRIVIAL(info) << "decode_plate_thumbnails: success plate " << plate_number(pd.plate_index)
                             << " (" << img.cols << "x" << img.rows << ")";
 
     // Populate plate_thumbnail only after successful decode (no half-state).

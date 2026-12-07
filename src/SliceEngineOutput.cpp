@@ -435,7 +435,7 @@ void SliceEngine::assemble_plate_stats(int plate_id, const PlateSliceResult& res
     plate_stats.print_time = normal_mode.time - normal_mode.prepare_time;
     if (!std::isfinite(plate_stats.print_time))
     {
-        BOOST_LOG_TRIVIAL(warning) << "Plate " << plate_id << " print time is non-finite (" << normal_mode.time
+        BOOST_LOG_TRIVIAL(warning) << "Plate " << plate_number(plate_id) << " print time is non-finite (" << normal_mode.time
                                    << " - " << normal_mode.prepare_time << "), falling back to 0";
         plate_stats.print_time = 0.0f;
     }
@@ -560,7 +560,7 @@ void SliceEngine::assemble_plate_stats(int plate_id, const PlateSliceResult& res
     {
         if (pd->plate_index == plate_id && !pd->thumbnail_file.empty())
         {
-            plate_stats.model_thumbnail = "Metadata/plate_" + std::to_string(plate_id + 1) + ".png";
+            plate_stats.model_thumbnail = "Metadata/plate_" + std::to_string(plate_number(plate_id)) + ".png";
             break;
         }
     }

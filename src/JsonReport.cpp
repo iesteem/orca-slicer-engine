@@ -41,7 +41,7 @@ static ordered_json issue_to_json(const Issue& issue)
 {
     ordered_json j;
     j["level"] = issue_level_name(issue.level);
-    j["plate_id"] = issue.plate_id >= 0 ? issue.plate_id + 1 : issue.plate_id;
+    j["plate_id"] = issue.plate_id >= 0 ? plate_number(issue.plate_id) : issue.plate_id;
     j["object_name"] = issue.object_name;
     j["z_height"] = issue.z_height;
     if (issue.layer >= 0)
@@ -200,7 +200,7 @@ std::string build_statistics_json(const SliceOutputStats& stats, const std::stri
     for (const auto& plate : stats.plates)
     {
         ordered_json pj;
-        pj["plate_id"] = plate.plate_id + 1;
+        pj["plate_id"] = plate_number(plate.plate_id);
         pj["success"] = plate.success;
 
         if (!plate.issues.empty())

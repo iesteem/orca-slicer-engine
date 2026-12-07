@@ -76,7 +76,7 @@ void SliceEngine::process_plate(int plate_id)
         // zero-product rc guard in run() covers the single-plate / all-empty
         // cases where this skip leaves the task with no output at all.
         m_stats.issues.push_back(make_warning(plate_id, "EMPTY_PLATE",
-            "Plate " + std::to_string(plate_id + 1) + " contains no printable objects and was skipped"));
+            "Plate " + std::to_string(plate_number(plate_id)) + " contains no printable objects and was skipped"));
         return;
     }
 
@@ -131,14 +131,14 @@ void SliceEngine::process_plate(int plate_id)
         catch (const std::exception& e)
         {
             BOOST_LOG_TRIVIAL(error)
-                << "Plate " << plate_id << ": config checks after build-volume failure threw "
+                << "Plate " << plate_number(plate_id) << ": config checks after build-volume failure threw "
                    "(plate already condemned, verdict unchanged): "
                 << e.what();
         }
         catch (...)
         {
             BOOST_LOG_TRIVIAL(error)
-                << "Plate " << plate_id << ": config checks after build-volume failure threw a "
+                << "Plate " << plate_number(plate_id) << ": config checks after build-volume failure threw a "
                    "non-standard exception (plate already condemned, verdict unchanged)";
         }
         return;
@@ -159,7 +159,7 @@ void SliceEngine::process_plate(int plate_id)
     if (!run_slicing(plate_id, print))
         return;
 
-    BOOST_LOG_TRIVIAL(info) << "Slicing completed for plate " << (plate_id + 1);
+    BOOST_LOG_TRIVIAL(info) << "Slicing completed for plate " << plate_number(plate_id);
 
     // --- Wipe-tower footprint auto-shrink (WIPE_TOWER_SHRUNK) ---
     // Between slicing and export: if the tower's real first-layer footprint
@@ -384,7 +384,7 @@ bool SliceEngine::run_build_volume_check(int plate_id, const std::set<int>& iden
 
     if (has_partly_outside)
     {
-        BOOST_LOG_TRIVIAL(error) << "Plate " << plate_id << " has objects outside build volume, skipping";
+        BOOST_LOG_TRIVIAL(error) << "Plate " << plate_number(plate_id) << " has objects outside build volume, skipping";
         mark_stage_failure(EXIT_PREPROCESS_ERROR);
         return false;
     }
@@ -503,7 +503,7 @@ bool SliceEngine::within_slicing_deadline(int plate_id)
     if (!(m_has_timeout && orca::deadline_expired(now, m_timeout_deadline)))
         return true;
 
-    BOOST_LOG_TRIVIAL(error) << "Slicing timed out for plate " << (plate_id + 1);
+    BOOST_LOG_TRIVIAL(error) << "Slicing timed out for plate " << plate_number(plate_id);
     record_stage_error(EXIT_SLICING_ERROR, make_error(plate_id, "SLICING_TIMEOUT",
                                         "Slicing timed out. The model may be too complex. If you believe this is "
                                         "an error, please submit an appeal for review."));
@@ -723,7 +723,7 @@ void SliceEngine::push_classified_issue(int plate_id, const orca::ExceptionClass
 void SliceEngine::emit_validate_warning(int plate_id, const StringObjectException& warning)
 {
     auto [obj_name, opt_hint] = format_exception_context(warning);
-    BOOST_LOG_TRIVIAL(warning) << "Plate " << plate_id << ": " << warning.string << obj_name << opt_hint;
+    BOOST_LOG_TRIVIAL(warning) << "Plate " << plate_number(plate_id) << ": " << warning.string << obj_name << opt_hint;
 
     // Pure classification (warning-path code table) lives in
     // orca::classify_validate_exception (unit-tested). NOTE: the ORGANIC type
@@ -745,9 +745,9 @@ bool SliceEngine::emit_validate_error(int plate_id, const StringObjectException&
     // the original code; all other error-path types are logged at error level.
     // (BOOST_LOG_TRIVIAL needs a literal severity name, so branch explicitly.)
     if (cls.continue_slicing)
-        BOOST_LOG_TRIVIAL(warning) << "Plate " << plate_id << ": " << err.string << obj_name << opt_hint;
+        BOOST_LOG_TRIVIAL(warning) << "Plate " << plate_number(plate_id) << ": " << err.string << obj_name << opt_hint;
     else
-        BOOST_LOG_TRIVIAL(error) << "Plate " << plate_id << ": " << err.string << obj_name << opt_hint;
+        BOOST_LOG_TRIVIAL(error) << "Plate " << plate_number(plate_id) << ": " << err.string << obj_name << opt_hint;
 
     push_classified_issue(plate_id, cls, err.string, obj_name, opt_hint);
     return cls.continue_slicing;
@@ -989,14 +989,14 @@ bool SliceEngine::check_filament_temp_mixing(int plate_id)
         "Cannot print multiple filaments which have large difference of "
         "temperature together. Otherwise, the extruder and nozzle may be "
         "blocked or damaged during printing.";
-    BOOST_LOG_TRIVIAL(error) << "Plate " << plate_id << ": " << msg;
+    BOOST_LOG_TRIVIAL(error) << "Plate " << plate_number(plate_id) << ": " << msg;
     record_stage_error(EXIT_PREPROCESS_ERROR, make_error(plate_id, "FILAMENT_TEMP_MIXING", msg));
     return false;
 }
 
 bool SliceEngine::run_slicing(int plate_id, Print& print)
 {
-    BOOST_LOG_TRIVIAL(info) << "Starting slicing process for plate " << plate_id << "...";
+    BOOST_LOG_TRIVIAL(info) << "Starting slicing process for plate " << plate_number(plate_id) << "...";
 
     try
     {
@@ -1007,7 +1007,7 @@ bool SliceEngine::run_slicing(int plate_id, Print& print)
         for (const auto& ex : exs.errors_)
         {
             std::string msg = ex.what();
-            BOOST_LOG_TRIVIAL(error) << "Plate " << plate_id << " slicing error: " << msg;
+            BOOST_LOG_TRIVIAL(error) << "Plate " << plate_number(plate_id) << " slicing error: " << msg;
             m_stats.issues.push_back(make_error(plate_id, "SLICING_ERROR",
                                                 "Slicing failed for this plate: " + msg));
         }
@@ -1016,7 +1016,7 @@ bool SliceEngine::run_slicing(int plate_id, Print& print)
     }
     catch (const SlicingError& ex)
     {
-        BOOST_LOG_TRIVIAL(error) << "Plate " << plate_id << " slicing error: " << ex.what();
+        BOOST_LOG_TRIVIAL(error) << "Plate " << plate_number(plate_id) << " slicing error: " << ex.what();
         record_stage_error(EXIT_SLICING_ERROR, make_error(
             plate_id, "SLICING_FATAL_ERROR",
             "A fatal slicing error occurred while processing this plate. "
@@ -1025,7 +1025,7 @@ bool SliceEngine::run_slicing(int plate_id, Print& print)
     }
     catch (const CanceledException&)
     {
-        BOOST_LOG_TRIVIAL(error) << "Plate " << plate_id << ": Slicing was cancelled.";
+        BOOST_LOG_TRIVIAL(error) << "Plate " << plate_number(plate_id) << ": Slicing was cancelled.";
         record_stage_error(EXIT_SLICING_ERROR, make_error(plate_id, "SLICING_CANCELLED",
                                             "Slicing was cancelled before completion. "
                                             "This may be caused by an external cancellation request or a resource limit."));
@@ -1033,7 +1033,7 @@ bool SliceEngine::run_slicing(int plate_id, Print& print)
     }
     catch (const std::exception& e)
     {
-        BOOST_LOG_TRIVIAL(error) << "Plate " << plate_id << " slicing exception: " << e.what();
+        BOOST_LOG_TRIVIAL(error) << "Plate " << plate_number(plate_id) << " slicing exception: " << e.what();
         record_stage_error(EXIT_SLICING_ERROR, make_error(plate_id, "SLICING_EXCEPTION",
                        "An unexpected internal error interrupted slicing for this plate. "
                        "This is not caused by the model — please try again or contact support."));
@@ -1081,7 +1081,7 @@ bool SliceEngine::apply_wipe_tower_shrink(int plate_id, Slic3r::Print& print, Pl
         if (rotation > orca::kTowerEpsilon && rotation < 360.0 - orca::kTowerEpsilon)
         {
             BOOST_LOG_TRIVIAL(info)
-                << "Plate " << plate_id << ": wipe tower rotated (" << rotation_raw
+                << "Plate " << plate_number(plate_id) << ": wipe tower rotated (" << rotation_raw
                 << " deg) — footprint auto-shrink skipped (out of v1 scope)";
             return true;
         }
@@ -1141,7 +1141,7 @@ bool SliceEngine::apply_wipe_tower_shrink(int plate_id, Slic3r::Print& print, Pl
 
     auto record_replan_failure = [this, plate_id](const std::string& what) -> bool {
         BOOST_LOG_TRIVIAL(error)
-            << "Plate " << plate_id << ": wipe tower shrink re-planning threw: " << what;
+            << "Plate " << plate_number(plate_id) << ": wipe tower shrink re-planning threw: " << what;
         record_stage_error(EXIT_SLICING_ERROR, make_error(
             plate_id, "SLICING_ERROR",
             "Wipe tower auto-shrink failed while re-planning the tower: " + what));
@@ -1200,7 +1200,7 @@ bool SliceEngine::apply_wipe_tower_shrink(int plate_id, Slic3r::Print& print, Pl
                 if (span_at_floor > budget)
                 {
                     BOOST_LOG_TRIVIAL(warning)
-                        << "Plate " << plate_id << ": wipe tower footprint cannot fit even at "
+                        << "Plate " << plate_number(plate_id) << ": wipe tower footprint cannot fit even at "
                            "floored volumes (model: span " << span_at_floor << " mm at driver "
                         << floor_driver << " mm3 vs budget " << budget << " mm) — leaving the "
                            "verdict to post-processing";
@@ -1213,14 +1213,14 @@ bool SliceEngine::apply_wipe_tower_shrink(int plate_id, Slic3r::Print& print, Pl
         if (!plan.feasible)
         {
             BOOST_LOG_TRIVIAL(warning)
-                << "Plate " << plate_id << ": wipe tower footprint overflows the bed but no "
+                << "Plate " << plate_number(plate_id) << ": wipe tower footprint overflows the bed but no "
                    "shrink knob can move (floored / out-of-scope direction) — leaving the "
                    "verdict to post-processing";
             return true;
         }
 
         BOOST_LOG_TRIVIAL(info)
-            << "Plate " << plate_id << ": wipe tower footprint overflows the bed by "
+            << "Plate " << plate_number(plate_id) << ": wipe tower footprint overflows the bed by "
             << (fp.max_y - bed.max_y) << " mm (far edge " << fp.max_y << " > " << bed.max_y
             << "); shrink attempt " << attempt << ": volume_scale=" << plan.volume_scale
             << " extra_spacing " << inputs.extra_spacing_pct << "% -> " << plan.extra_spacing_pct
@@ -1245,7 +1245,7 @@ bool SliceEngine::apply_wipe_tower_shrink(int plate_id, Slic3r::Print& print, Pl
         catch (const CanceledException&)
         {
             // Same grade run_slicing uses for cancellation.
-            BOOST_LOG_TRIVIAL(error) << "Plate " << plate_id << ": wipe tower shrink re-planning was cancelled";
+            BOOST_LOG_TRIVIAL(error) << "Plate " << plate_number(plate_id) << ": wipe tower shrink re-planning was cancelled";
             record_stage_error(EXIT_SLICING_ERROR, make_error(
                 plate_id, "SLICING_CANCELLED",
                 "Slicing was cancelled while re-planning the wipe tower."));
@@ -1296,7 +1296,7 @@ bool SliceEngine::apply_wipe_tower_shrink(int plate_id, Slic3r::Print& print, Pl
                 "wipe_tower",
                 "Reposition the wipe tower in the project or lower its flush volumes so no automatic reduction is needed."));
             BOOST_LOG_TRIVIAL(info)
-                << "Plate " << plate_id << ": wipe tower shrunk to fit after " << attempt
+                << "Plate " << plate_number(plate_id) << ": wipe tower shrunk to fit after " << attempt
                 << " re-plan(s); far edge now " << fp.max_y << " (bed max " << bed.max_y << ")";
             return true;
         }
@@ -1305,7 +1305,7 @@ bool SliceEngine::apply_wipe_tower_shrink(int plate_id, Slic3r::Print& print, Pl
     }
 
     BOOST_LOG_TRIVIAL(warning)
-        << "Plate " << plate_id << ": wipe tower still overflows the bed after 3 shrink "
+        << "Plate " << plate_number(plate_id) << ": wipe tower still overflows the bed after 3 shrink "
            "attempts — leaving the verdict to post-processing (TOOLPATH_OUTSIDE)";
     return true;
 }
@@ -1338,7 +1338,7 @@ bool SliceEngine::export_gcode(int plate_id, Print& print, PlateSliceResult& res
     std::string gcode_output = m_cfg.temp_dir + "/plate_" + std::to_string(plate_id) + ".gcode";
     m_temp_files.push_back(gcode_output);
 
-    BOOST_LOG_TRIVIAL(info) << "Exporting G-code for plate " << plate_id << "...";
+    BOOST_LOG_TRIVIAL(info) << "Exporting G-code for plate " << plate_number(plate_id) << "...";
 
     try
     {
@@ -1384,7 +1384,7 @@ bool SliceEngine::export_gcode(int plate_id, Print& print, PlateSliceResult& res
         // extruder ID handling to fail during G-code export.
         if (is_wipe_tower_error(result))
         {
-            BOOST_LOG_TRIVIAL(error) << "Wipe tower tool change mismatch on plate " << (plate_id + 1)
+            BOOST_LOG_TRIVIAL(error) << "Wipe tower tool change mismatch on plate " << plate_number(plate_id)
                                      << ". This model may be incompatible with the "
                                         "prime tower. Please disable the prime tower and re-submit.";
             m_stats.issues.push_back(make_error(plate_id, "WIPE_TOWER_TOOLCHANGE_ERROR",
@@ -1393,7 +1393,7 @@ bool SliceEngine::export_gcode(int plate_id, Print& print, PlateSliceResult& res
         }
         else
         {
-            BOOST_LOG_TRIVIAL(error) << "Failed to export G-code for plate " << plate_id << ": " << e.what();
+            BOOST_LOG_TRIVIAL(error) << "Failed to export G-code for plate " << plate_number(plate_id) << ": " << e.what();
         }
         // Hand-written triplet, NOT record_stage_error(int, Issue): the issue
         // goes to this plate's result list (consumed by the per-plate JSON
@@ -1731,10 +1731,10 @@ static void remove_unusable_gcode(int plate_id, PlateSliceResult& slice_result)
     boost::system::error_code ec;
     boost::filesystem::remove(slice_result.gcode_path, ec);
     if (ec)
-        BOOST_LOG_TRIVIAL(warning) << "Plate " << (plate_id + 1)
+        BOOST_LOG_TRIVIAL(warning) << "Plate " << plate_number(plate_id)
                                    << ": failed to discard unusable G-code file ("
                                    << ec.message() << ")";
-    BOOST_LOG_TRIVIAL(warning) << "Plate " << (plate_id + 1)
+    BOOST_LOG_TRIVIAL(warning) << "Plate " << plate_number(plate_id)
                                << ": empty G-code layers, G-code file discarded";
 }
 

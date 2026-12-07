@@ -32,7 +32,7 @@ struct SliceOutputStats
         // assemble_plate_stats before most fields are assigned — without
         // defaults those fields hold indeterminate values that the JSON
         // aggregation would read.
-        int plate_id = -1; // 0-based plate index (JSON emits plate_id+1); -1 = unknown/unset
+        int plate_id = -1; // 0-based plate index (JSON emits plate_number(plate_id)); -1 = unknown/unset
         bool success = false;
         std::string gcode_file;
 

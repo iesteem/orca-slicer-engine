@@ -12,5 +12,7 @@ EXIT_SLICING_ERROR(4)。
 
 ## 附带契约
 
-- 日志 `Filtered model: ... on plate N` 是 **1-based 用户盘号**；
-  `Starting slicing for plate M` 是 **0-based 内部索引**；JSON 用 1-based。
+- JSON 用 1-based 盘号。本判例成文时引用的两条日志行均已不是现状（2026-12-07 标注）：
+  `Filtered model: ... on plate N` 已于 2026-07-31 随 `filter_instances` 重构移除；
+  `Starting slicing for plate M` 当时是 **0-based 内部索引**，2026-12-07 起引擎自有
+  日志行一律 1-based（见 json-output.md“编号约定”）。

@@ -506,3 +506,45 @@ TEST_CASE("CLI: thumbnail gate logs one error line per rejected plate", "[integr
     rm(base + ".json");
     rm(cli_capture_path());
 }
+
+// ============================================================================
+// Plate numbering in the engine log (2026-12-07). Engine log lines used to
+// mix two bases for the same plate — "Starting slicing process for plate 0"
+// directly followed by "Slicing completed for plate 1" — because most sites
+// streamed the raw 0-based index while a few added one. Every engine log
+// line now goes through plate_number() and is 1-based like the JSON
+// plate_id. Pinned here at the CLI layer (the in-process tests see console
+// logging only). File names inside fork lines (plate_0.gcode) keep the
+// internal index on purpose and are out of scope.
+// ============================================================================
+TEST_CASE("CLI: engine log lines number plates from 1", "[integration][cli][log]")
+{
+    const std::string base = testutil::tmp_base("cli_plate_numbering");
+    rm(base + ".log");
+    rm(base + ".json");
+    rm(base + ".gcode.3mf");
+
+    CliResult r = run_cli(std::string(ORCA_TEST_FIXTURE) + " -r \"" ORCA_TEST_RESOURCES_ROOT "\" -o " + base);
+    INFO(r.out);
+    REQUIRE(r.exited);
+    REQUIRE(r.exit_code == 0);
+
+    const std::string log = read_file(base + ".log");
+    // The project's single plate is "plate 1" on every engine line.
+    REQUIRE(log.find("decode_plate_thumbnails: success plate 1 ") != std::string::npos);
+    REQUIRE(log.find("Starting slicing process for plate 1...") != std::string::npos);
+    REQUIRE(log.find("Slicing completed for plate 1") != std::string::npos);
+    REQUIRE(log.find("Exporting G-code for plate 1...") != std::string::npos);
+    // ...and the old 0-based label form is gone from the WHOLE log: no
+    // "plate 0"/"Plate 0" with a space anywhere, which also covers the
+    // lines this run does not reach (skip, mismatch, timeout, error
+    // prefixes). Temporary file names keep the internal index but are
+    // spelled plate_0.gcode, with an underscore.
+    REQUIRE(count_occurrences(log, "plate 0") == 0);
+    REQUIRE(count_occurrences(log, "Plate 0") == 0);
+
+    rm(base + ".log");
+    rm(base + ".json");
+    rm(base + ".gcode.3mf");
+    rm(cli_capture_path());
+}

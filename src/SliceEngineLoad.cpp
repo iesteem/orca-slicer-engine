@@ -242,14 +242,14 @@ bool SliceEngine::read_3mf_model()
         boost::system::error_code ec;
         const std::string conventional =
             (boost::filesystem::path(m_model.get_backup_path())
-             / ("Metadata/plate_" + std::to_string(pd->plate_index + 1) + ".png")).string();
+             / ("Metadata/plate_" + std::to_string(plate_number(pd->plate_index)) + ".png")).string();
         if (!boost::filesystem::exists(conventional, ec))
             continue;
         pd->thumbnail_file = conventional;
         m_stats.issues.push_back(make_tip(
             pd->plate_index, "PLATE_THUMBNAIL_ADOPTED",
-            "Plate " + std::to_string(pd->plate_index + 1) + " has no thumbnail_file declaration; "
-                "Metadata/plate_" + std::to_string(pd->plate_index + 1) +
+            "Plate " + std::to_string(plate_number(pd->plate_index)) + " has no thumbnail_file declaration; "
+                "Metadata/plate_" + std::to_string(plate_number(pd->plate_index)) +
                 ".png from the 3MF archive is used as its main thumbnail"));
     }
 
@@ -561,7 +561,7 @@ bool SliceEngine::validate_plate_thumbnails()
             continue;
 
         const int plate_id = pd->plate_index;
-        const std::string plate_no = std::to_string(plate_id + 1);
+        const std::string plate_no = std::to_string(plate_number(plate_id));
         std::string msg;
         std::string suggestion;
         if (m_synthesized_single_plate)

@@ -15,9 +15,9 @@
 
 #include "libslic3r/libslic3r.h"
 
-void log_plate_message(const char* stage, const char* level, int plate, const std::string& msg)
+void log_plate_message(const char* stage, const char* level, int plate_index, const std::string& msg)
 {
-    std::string full = std::string(stage) + " " + level + ": Plate " + std::to_string(plate) + ": " + msg;
+    std::string full = std::string(stage) + " " + level + ": Plate " + std::to_string(plate_number(plate_index)) + ": " + msg;
     if (std::strcmp(level, "ERROR") == 0)
         BOOST_LOG_TRIVIAL(error) << full;
     else if (std::strcmp(level, "WARNING") == 0)
