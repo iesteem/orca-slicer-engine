@@ -10,6 +10,7 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <cstdlib>
 #include <memory>
 #include <set>
 #include <string>
@@ -66,6 +67,39 @@ std::unique_ptr<SliceRun> run_full(const char* fixture_path, const char* tag)
 // (A format/single-plate override overload of run_full lived here until plate
 // selection was removed on 2026-11-11 — the engine now always slices all
 // plates; the 2-arg overload above covers every case.)
+
+// Rewrite src→dst as the same zip, optionally dropping members (drop =
+// comma-separated member names; empty keeps all) and/or stripping every
+// plate-block thumbnail_file declaration from model_settings.config
+// (strip_attr). std::system python3, the make_zip_slip_3mf pattern
+// (test_file_validation.cpp) — libzip is not linked into the test binary. The
+// python source deliberately contains no double quotes: the regex matches the
+// XML quoting with '.' so the outer shell quoting stays a single level.
+void craft_thumbnail_variant(const std::string& src, const std::string& dst,
+                             const std::string& drop, bool strip_attr)
+{
+    boost::system::error_code ec;
+    boost::filesystem::remove(dst, ec);
+    const std::string cmd =
+        "python3 -c \"import zipfile,re;"
+        "src='" + src + "';dst='" + dst + "';drop=set('" + drop + "'.split(','));sa=" +
+        (strip_attr ? "1" : "0") + ";"
+        "zin=zipfile.ZipFile(src);o=zipfile.ZipFile(dst,'w',zipfile.ZIP_DEFLATED);"
+        "items=[(i.filename,zin.read(i.filename)) for i in zin.infolist() if i.filename not in drop];"
+        "items=[(n,re.sub(rb'<metadata key=.thumbnail_file. value=[^>]*/>\\n?',b'',d)) "
+        "if (sa and n=='Metadata/model_settings.config') else (n,d) for n,d in items];"
+        "[o.writestr(n,d) for n,d in items];o.close()\"";
+    REQUIRE(std::system(cmd.c_str()) == 0);
+}
+
+// Message of the first aggregated issue carrying `code`; empty when absent.
+std::string first_issue_message(const SliceOutputStats& s, const std::string& code)
+{
+    for (const auto& iss : s.issues)
+        if (iss.code == code)
+            return iss.message;
+    return "";
+}
 
 } // namespace
 
@@ -635,6 +669,10 @@ TEST_CASE("Multi-plate with one empty plate: benign skip, partial success", "[in
     // the always-rebuild reassignment must be a no-op and stay SILENT —
     // desktop-authored files never see a PLATE_MEMBERSHIP_REBUILT tip.
     REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "PLATE_MEMBERSHIP_REBUILT", IssueLevel::tip));
+
+    // Thumbnail-gate exemption lock: plate 2 is empty (and plate 1 carries a
+    // thumbnail), so the station thumbnail rule must stay silent here.
+    REQUIRE_FALSE(testutil::has_issue_any(r->run->stats(), "PLATE_THUMBNAIL_MISSING"));
 }
 
 // ============================================================================
@@ -828,6 +866,10 @@ TEST_CASE("Plate-less 3MF with all objects unprintable fails loudly", "[integrat
     // NO_PLATES_PRODUCED must stay silent — single attribution.
     REQUIRE_FALSE(testutil::has_issue_level(r->run->stats(), "NO_PLATES_PRODUCED", IssueLevel::error));
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
+
+    // Thumbnail-gate exemption lock: a synthesized plate with zero printable
+    // instances counts as empty — the gate must not steal this attribution.
+    REQUIRE_FALSE(testutil::has_issue_any(r->run->stats(), "PLATE_THUMBNAIL_MISSING"));
 }
 
 // ============================================================================
@@ -848,6 +890,192 @@ TEST_CASE("Plate-less 3MF with out-of-bed object fails at build-volume", "[integ
 
     REQUIRE(testutil::has_issue_level(r->run->stats(), "BUILD_VOLUME_OUTSIDE_XY", IssueLevel::error));
     REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
+}
+
+// ============================================================================
+// Case 23b — Station plate-thumbnail gate (2026-12-04). The model station
+// audits delivered gcode.3mf for a per-plate thumbnail: the <plate> block
+// must carry a thumbnail_file field and the referenced PNG must exist in
+// Metadata/. The headless engine cannot render one, so the output thumbnail
+// is entirely input-sourced (importer mirrors the archive's Metadata/*.png
+// into the backup temp dir, exporter copies from there — chain documented on
+// validate_plate_thumbnails), and the exporter keys both the output field
+// and the PNG copy on PlateData::thumbnail_file. So the engine audits the
+// INPUT before slicing:
+//   - a plate that does not declare thumbnail_file gets the conventional
+//     Metadata/plate_N.png adopted when the archive holds it (reported as a
+//     PLATE_THUMBNAIL_ADOPTED tip) — otherwise its PNG would never transit;
+//   - a non-empty plate left with no usable thumbnail fails rc=6 with a
+//     PLATE_THUMBNAIL_MISSING error whose message names the missing half.
+// Variants are crafted at runtime from committed fixtures
+// (craft_thumbnail_variant) so no near-duplicate binaries are committed.
+// ============================================================================
+TEST_CASE("Plate with declared but absent thumbnail PNG rejected (rc 6)", "[integration][slice][fail][thumbnail]")
+{
+    const std::string base = testutil::tmp_base("thumb_no_png");
+    const std::string variant = base + "_src.3mf";
+    PathCleanup variant_cleanup(variant);
+    craft_thumbnail_variant(std::string(ORCA_TEST_FIXTURE_DIR) + "/accuracy/bistable_hinge.3mf",
+                            variant, "Metadata/plate_1.png", false);
+    auto r = run_full(variant.c_str(), "thumb_no_png");
+
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 6);
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "PLATE_THUMBNAIL_MISSING", IssueLevel::error));
+
+    // The message names the half that failed — the declaration is there, its
+    // file is not — and nothing was adopted.
+    REQUIRE(first_issue_message(r->run->stats(), "PLATE_THUMBNAIL_MISSING").find(
+                "declares thumbnail_file but that file is not in the 3MF archive") != std::string::npos);
+    REQUIRE_FALSE(testutil::has_issue_any(r->run->stats(), "PLATE_THUMBNAIL_ADOPTED"));
+
+    // The condemned plate is visible as a fabricated placeholder (success
+    // = false) even though slicing never started.
+    REQUIRE(r->run->stats().plates.size() == 1);
+    REQUIRE_FALSE(r->run->stats().plates.front().success);
+    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
+}
+
+TEST_CASE("Plate with PNG but no thumbnail_file declaration is rescued by conventional name",
+          "[integration][slice][ok][thumbnail]")
+{
+    // The PNG stays in the archive; only the declaration is stripped. This is
+    // the shape a download pipeline produces (Downloads batch 2026-12-04: 2
+    // projects, 23 plates), and the transit chain — keyed on the declaration
+    // — used to drop the PNG from the delivered package.
+    const std::string base = testutil::tmp_base("thumb_no_attr");
+    const std::string variant = base + "_src.3mf";
+    PathCleanup variant_cleanup(variant);
+    craft_thumbnail_variant(std::string(ORCA_TEST_FIXTURE_DIR) + "/accuracy/bistable_hinge.3mf",
+                            variant, "", true);
+    auto r = run_full(variant.c_str(), "thumb_no_attr");
+
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "PLATE_THUMBNAIL_ADOPTED", IssueLevel::tip));
+    REQUIRE_FALSE(testutil::has_issue_any(r->run->stats(), "PLATE_THUMBNAIL_MISSING"));
+    REQUIRE(boost::filesystem::exists(r->output_file));
+
+    const std::string png = testutil::extract_3mf_entry(r->output_file, "Metadata/plate_1.png");
+    REQUIRE(png.compare(0, 4, "\x89PNG", 4) == 0);
+    REQUIRE(r->run->stats().plates.front().model_thumbnail == "Metadata/plate_1.png");
+}
+
+TEST_CASE("Plate with neither declaration nor PNG rejected (rc 6)", "[integration][slice][fail][thumbnail]")
+{
+    // Adoption has nothing to take once the conventional PNG is gone as well,
+    // so the plate must still fail — and the message must name the other
+    // half: the two halves call for different repairs (re-export the project
+    // vs. open the plate in the slicer first so a thumbnail is generated).
+    const std::string base = testutil::tmp_base("thumb_neither");
+    const std::string variant = base + "_src.3mf";
+    PathCleanup variant_cleanup(variant);
+    craft_thumbnail_variant(std::string(ORCA_TEST_FIXTURE_DIR) + "/accuracy/bistable_hinge.3mf",
+                            variant, "Metadata/plate_1.png", true);
+    auto r = run_full(variant.c_str(), "thumb_neither");
+
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 6);
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "PLATE_THUMBNAIL_MISSING", IssueLevel::error));
+    REQUIRE(first_issue_message(r->run->stats(), "PLATE_THUMBNAIL_MISSING").find(
+                "does not declare thumbnail_file and Metadata/plate_1.png is not in the 3MF archive")
+            != std::string::npos);
+    REQUIRE_FALSE(testutil::has_issue_any(r->run->stats(), "PLATE_THUMBNAIL_ADOPTED"));
+    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
+}
+
+TEST_CASE("Multi-plate project with undeclared thumbnails is rescued plate by plate",
+          "[integration][slice][ok][thumbnail]")
+{
+    // mixed_filament_two_plate.3mf carries plate_1.png and plate_2.png;
+    // stripping both declarations leaves two rescuable plates, and both
+    // thumbnails must reach the delivered package.
+    const std::string base = testutil::tmp_base("thumb_rescue_2p");
+    const std::string variant = base + "_src.3mf";
+    PathCleanup variant_cleanup(variant);
+    craft_thumbnail_variant(std::string(ORCA_TEST_FIXTURE_DIR) + "/mixed_filament_two_plate.3mf",
+                            variant, "", true);
+    auto r = run_full(variant.c_str(), "thumb_rescue_2p");
+
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "PLATE_THUMBNAIL_ADOPTED", IssueLevel::tip));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 1, "PLATE_THUMBNAIL_ADOPTED", IssueLevel::tip));
+    REQUIRE_FALSE(testutil::has_issue_any(r->run->stats(), "PLATE_THUMBNAIL_MISSING"));
+    REQUIRE(r->run->stats().plates.size() == 2);
+
+    for (const char* plate : {"plate_1", "plate_2"})
+    {
+        const std::string png = testutil::extract_3mf_entry(
+            r->output_file, std::string("Metadata/") + plate + ".png");
+        REQUIRE(png.compare(0, 4, "\x89PNG", 4) == 0);
+    }
+}
+
+TEST_CASE("Rescued plate does not mask a sibling that has no thumbnail", "[integration][slice][fail][thumbnail]")
+{
+    // Declarations stripped from both plates and plate_2.png removed: plate 1
+    // is rescuable, plate 2 has nothing. The run must still fail, and only
+    // plate 2 may carry the error.
+    const std::string base = testutil::tmp_base("thumb_rescue_mixed");
+    const std::string variant = base + "_src.3mf";
+    PathCleanup variant_cleanup(variant);
+    craft_thumbnail_variant(std::string(ORCA_TEST_FIXTURE_DIR) + "/mixed_filament_two_plate.3mf",
+                            variant, "Metadata/plate_2.png", true);
+    auto r = run_full(variant.c_str(), "thumb_rescue_mixed");
+
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 6);
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 1, "PLATE_THUMBNAIL_MISSING", IssueLevel::error));
+    REQUIRE_FALSE(testutil::has_plate_issue(r->run->stats(), 0, "PLATE_THUMBNAIL_MISSING", IssueLevel::error));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "PLATE_THUMBNAIL_ADOPTED", IssueLevel::tip));
+    REQUIRE_FALSE(boost::filesystem::exists(r->output_file));
+}
+
+TEST_CASE("Plateless 3MF without plate_1.png rejected at the thumbnail gate", "[integration][slice][fail][thumbnail][plateless]")
+{
+    // plateless_single.3mf (regenerated 2026-12-04 with the conventional
+    // plate_1.png so the P-22 success path stays green) minus that PNG: the
+    // synthesized single plate is non-empty by construction, so the station
+    // rule applies to it exactly as to a metadata-declared plate.
+    const std::string base = testutil::tmp_base("thumb_plateless");
+    const std::string variant = base + "_src.3mf";
+    PathCleanup variant_cleanup(variant);
+    craft_thumbnail_variant(std::string(ORCA_TEST_FIXTURE_DIR) + "/plateless_single.3mf",
+                            variant, "Metadata/plate_1.png", false);
+    auto r = run_full(variant.c_str(), "thumb_plateless");
+
+    REQUIRE_FALSE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 6);
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "PLATE_THUMBNAIL_MISSING", IssueLevel::error));
+    REQUIRE(first_issue_message(r->run->stats(), "PLATE_THUMBNAIL_MISSING").find(
+                "no plate metadata and no Metadata/plate_1.png") != std::string::npos);
+    // The synthesis itself is still reported (P-22 triage marker survives
+    // the rejection).
+    REQUIRE(testutil::has_issue_level(r->run->stats(), "PLATE_DATA_SYNTHESIZED", IssueLevel::tip));
+}
+
+TEST_CASE("Plateless 3MF with conventional plate_1.png: thumbnail transits to output", "[integration][slice][ok][thumbnail][plateless]")
+{
+    // Positive transit chain for the synthesized plate: read_3mf_model
+    // adopts the conventional PNG when it exists and says so with a tip,
+    // decode_plate_thumbnails validates it, and the exporter copies it — the
+    // delivered package carries the entry the station audit requires.
+    auto r = run_full(ORCA_TEST_FIXTURE_DIR "/plateless_single.3mf", "thumb_transit");
+
+    REQUIRE(r->run->stats().success);
+    REQUIRE(r->run->exit_code() == 0);
+    REQUIRE(boost::filesystem::exists(r->output_file));
+    REQUIRE(testutil::has_plate_issue(r->run->stats(), 0, "PLATE_THUMBNAIL_ADOPTED", IssueLevel::tip));
+
+    const std::string png = testutil::extract_3mf_entry(r->output_file, "Metadata/plate_1.png");
+    REQUIRE(png.size() > 100);
+    REQUIRE(png.compare(0, 4, "\x89PNG", 4) == 0);
+
+    // model_thumbnail reports honestly for plateless files once the
+    // conventional-name adoption filled the synthesized plate's thumbnail_file.
+    REQUIRE(r->run->stats().plates.size() == 1);
+    REQUIRE(r->run->stats().plates.front().model_thumbnail == "Metadata/plate_1.png");
 }
 
 // ============================================================================
@@ -1365,8 +1593,11 @@ TEST_CASE("Tool-height outside via custom G-code: unattributable, single issue",
 // row allocation explodes. Fix: cap the DP at n <= 16 (tables ~8.4 MB) and
 // return the natural (start-extruder-first) order above that.
 //
-// tool_ordering_32_extruders.3mf = the production file verbatim
-// (md5 dcf53772f7c069a4cd3adf1f46394cb8).
+// tool_ordering_32_extruders.3mf = the production file (original md5
+// dcf53772f7c069a4cd3adf1f46394cb8) plus an injected station-audit
+// thumbnail (plate_1.png + thumbnail_file declaration, 2026-12-04): without
+// it the file predates the thumbnail gate and would fail rc=6 before ever
+// reaching the ordering path this case guards.
 //
 // Post-fix contract pinned here (stable under both repo resources 02.03.04
 // and delivery resources 02.03.06): the slice COMPLETES (no crash, the

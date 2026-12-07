@@ -39,7 +39,7 @@
 注意：几何缺陷检查（GEOM_*）历史上**全为 warning 不阻断**，
 `has_geom_error` 阻断分支是死代码（判例 P-12）。
 
-## Issue Code 全表（73 个，按域分组）
+## Issue Code 全表（75 个，按域分组）
 
 ### 输入/加载（→ exit 3）
 
@@ -63,6 +63,8 @@
 | NO_PLATES_PRODUCED | error | 零产物兜底观测：所有请求盘被跳过/失败且无任何产物时发（run() 末尾，plate_id=-1）→ exit 6；已有 error/serious_warning 级 issue 时**抑制**（保持单一归因，P-23 Fix B） |
 | PLATE_MEMBERSHIP_REBUILT | tip | 3MF 盘元数据与几何不符，实例归属已按桌面语义几何重排（P-24 always-rebuild，plate_id=-1，message 含 reassigned/dropped 计数）；仅在归属实际变化时发，一致文件零噪音 |
 | INSTANCE_NOT_ON_ANY_PLATE | warning | 实例不与任何盘相交，被丢弃不打印（plate_id=-1，带 object_name 与 suggestion）。桌面 parity：完全出界不阻断切片其余盘（GLCanvas3D 仅 partly-outside 走 build-volume 阻断；P-24） |
+| PLATE_THUMBNAIL_MISSING | error | 模型站审核契约：非空盘在约定名采纳（见下一行）之后仍无可用主缩略图 → exit 6，逐盘发，日志每盘一行（`PLATE_THUMBNAIL_MISSING: plate N: ...`，N 与 JSON `plate_id` 同为 1 起始；另有一条既有的汇总 error 行，只含首个被拒盘的消息）；空盘豁免（豁免信号与 EMPTY_PLATE 同源）。消息区分两种缺失，修复方式不同：**声明了 `thumbnail_file` 但归档内无该文件**（重新导出工程即可）；**既无声明也无 `Metadata/plate_N.png`**（需先在切片软件里打开各盘生成缩略图，再导出）；合成盘无 `plate_1.png` 另有单独文案。headless 引擎不渲染缩略图，产物缩略图全由输入透传，故在输入侧设卡（2026-12-04；2026-12-07 增约定名采纳与消息拆分） |
+| PLATE_THUMBNAIL_ADOPTED | tip | `<plate>` 块未声明 `thumbnail_file`，但归档内有约定名 `Metadata/plate_N.png`（合成盘为 `plate_1.png`）：引擎按约定名采纳为主缩略图并透传进产物，逐盘发 tip 备查——没有它，"输入缺声明却 rc=0"无从解释。仅提示，不阻断（2026-12-07） |
 
 ### 预设/配置（→ exit 6，部分 warning）
 
@@ -139,6 +141,7 @@ INTERNAL_FATAL（引擎内部缺陷，出现即 bug）。
 
 | 版本 | 变更 |
 |---|---|
+| 2.2.2 (2026-12-07) | 新增 `PLATE_THUMBNAIL_MISSING`（error，exit 6，模型站缩略图前校验：非空盘在约定名采纳后仍无主缩略图，逐盘发、日志每盘一行、消息区分两种缺失）与 `PLATE_THUMBNAIL_ADOPTED`（tip，`<plate>` 块未声明 `thumbnail_file` 而归档内有约定名 `Metadata/plate_N.png` 时按约定名采纳，仅提示不阻断）。全表 73→75。入参与输出字段侧的变更见 json-output.md 同版本行 |
 | 2.2.1 (2026-11-18 追加) | 新增 `WIPE_TOWER_SHRUNK`（warning，rc=0，塔深度向越界自动收缩，P-08 族治本）与 `PRINT_NEED_SUPPORT_ON`（error，exit 7，欠账补登记——code 于同日早些时候落地但未同步本表，违反契约规则 1，本次一并补上）。全表 71→73 |
 | 2.2.1 (2026-11-12) | rc=2 行修正为「保留未发射」：文档漂移对齐实测——缺文件落 rc=3 `LOAD_3MF_ERROR`（SliceEngine.cpp 加载 catch 折叠），决策不补发射点（方案 A：修文档而非加检查，B/C 已评估弃置）。行为零变更 |
 | 2.2.0 (2026-10-19 追加) | 退出码值与语义零变更；P-28 收窄"无 JSON 文件"场景语义注记（见顶部引注）：显式 json_output_path 下引擎执行过的失败（含 rc=3/6）均落盘报告文件 |

@@ -20,7 +20,9 @@
 ## 编号约定
 
 - **`plate_id` 一律 1-based**（内部 0-based + 1；日志里 `Starting slicing
-  for plate M` 是 0-based，勿混淆）
+  for plate M` 以及各处 `Plate M:` 日志前缀是 0-based，勿混淆；缩略图门的
+  日志行 `PLATE_THUMBNAIL_MISSING: plate N` 与 issue 消息里的 `Plate N`
+  则是 1-based，与 `plate_id` 一致）
 - **`filaments[].id` 一律 1-based**（内部 extruder 0-based + 1）
 
 ## 数值精度
@@ -138,7 +140,7 @@
   // 同为**声明层语义**：是预设/项目的声明，不是"实际挤出支撑"的证据
   // （后者是 support_free，gcode 实际层，刻意不同源，勿混用）。App 一键
   // 打印按槽读此字段（前端看不到引擎部署的耗材预设资源，无法自行判定）。
-  "model_thumbnail": "<base64 PNG>",  // 可为空串
+  "model_thumbnail": "Metadata/plate_N.png",  // 产物包内路径（主缩略图透传自输入；无缩略图源时为空串）
   "long_retraction_when_cut": false,
   "support_free": true                // gcode 实际层：该盘支撑挤出体积为 0（含配置
                                       // 开启但自支撑的场景；普通/树/筏支撑均计）
@@ -160,6 +162,7 @@
 | 2.2.0 (2026-10-19 追加 P-28) | **文件通道**：显式 json_output_path 无条件落盘（含 rc=3/6 早期失败；CLI 因 main.c 预填而恒落盘）；2026-10-13 防垃圾文件决策收窄至"未传路径的 C API 直调方失败运行"。裸 `-j` 对齐为预填 `<output>.json`（原发空路径=只打印不落盘，与帮助文本矛盾）。报告字段与不变式不变 |
 | 2.2.0 (2026-10-19 追加) | 顶层新增 `exit_code`（int，恒输出：进程/C API 返回码原样镜像，棘轮语义勿从 issues 反推，值域 {0,3,4,5,6,7}，rc=1/99 无报告）与 `error_message`（string，恒输出：成功为空串、失败为人类可读摘要、与 slic3r_get_error 同串）。不变式 success ⟺ exit_code==0 ⟺ error_message==""。同时关闭 empty-plate-zero-product-rc.md 遗留项 2（"error_message 不进 JSON"） |
 | 2.2.0 (2026-10-10) | 顶层新增可选 `resources_version`（vendor profile 版本原样回显，缺席=未知）；`print_info_total` 新增可选 `support_free`（gcode 实际层：true=零支撑挤出，仅整体 success 时输出）与 `mixed_filament_used`（plates[] 非空即输出，输入文件属性）；`plates[]` success 组新增 `support_free`（同 gcode 实际层语义）。三者缺席一律=未知，非 false/空串；support_free 缺席坍缩在保守侧（"有支撑"）。同版 issue 码新增见 exit-codes.md（NO_PLATES_PRODUCED、PLATE_MEMBERSHIP_REBUILT、INSTANCE_NOT_ON_ANY_PLATE） |
+| 2.2.2 (2026-12-04 新增，12-07 修订) | **模型站缩略图前校验（阻断）**：站点审核交付物时要求每个盘的 `<plate>` 块有 `thumbnail_file` 字段且 Metadata 下缩略图文件实存（空盘豁免）。引擎不渲染缩略图、产物缩略图全由输入透传，故在输入侧镜像同一条件、在切片前设卡。①**约定名采纳**：`<plate>` 块未声明 `thumbnail_file` 而归档内有 `Metadata/plate_N.png`（合成盘为 `plate_1.png`）时采纳之并透传进产物，逐盘发 tip 级 `PLATE_THUMBNAIL_ADOPTED` 备查。②非空盘采纳后仍无缩略图 → error 级 `PLATE_THUMBNAIL_MISSING`（逐盘、plate_id 归属、→ exit 6），消息区分“声明了但归档内无该文件”与“既无声明也无约定名 PNG”两种缺失（修复方式不同），日志每盘一行；空盘豁免（判空信号与 EMPTY_PLATE 同源，取重建后归属）。配套：合成盘缩略图与 `model_thumbnail` 如实上报（此前恒空串）。`gcode_file` 不参与判定。被门中止的运行里 `plates[]` 只含被拒盘占位（见已知语义注意点）。同码行见 exit-codes.md |
 | v02.01.07 (2026-09-24) | 无 plate 元数据 3MF 合成单盘：`issues[]` 新增 tip 级 `PLATE_DATA_SYNTHESIZED`；此类文件 plates[] 首次可含成功盘（plate_id=1、无 model_thumbnail） |
 | v02.01.10 (2026-06-11) | `plates[].filaments[].filament_id` → `id`。libslic3r 内部 `FilamentInfo::filament_id` 不变 |
 
@@ -168,16 +171,33 @@
 - 失败盘的 `print_time/weight/filaments` 字段**不输出**（非零垃圾值不可
   断言，见 test_slice_e2e 的写测试点）——下游必须按"键缺失 = 无数据"
   处理，而非默认 0。
-- `plate_count` 计**所有**盘（含失败），`print_info_total` 聚合**仅成功盘**
-  ——两者口径不同。
+- `plate_count` 是 `plates[]` 的**记录数**，不是工程盘数：含失败盘的占位
+  记录，不含空盘，也不含被前校验中止、未轮到切片的盘；
+  `print_info_total` 聚合**仅成功盘**——两者口径不同。
 - all-or-nothing 打包（P-05）下，任一盘失败 → `success=false` 且
   `output_file=""`，即使其余盘切片成功（其 per-plate 数据仍在 plates[] 里）。
   调试开关 `--keep-failed-gcode3mf`（2026-10-20）会在 rc=7 时把 gcode.3mf
   落盘，但**不改变本契约**：`output_file` 仍为 ""（产物是取证用，非交付）。
 - 无 plate 元数据的 3MF（第三方导出）按桌面 Orca 语义合成单盘切全部
   printable 实例，并发 tip 级 `PLATE_DATA_SYNTHESIZED`（云端可用其区分
-  "真单盘文件"与"无盘文件被合成"）；合成盘无缩略图源，
-  `model_thumbnail` 为空。
+  "真单盘文件"与"无盘文件被合成"）。2026-12-04 起合成盘缩略图按约定名
+  `Metadata/plate_1.png` 处置（约定名采纳的特例，同样发
+  `PLATE_THUMBNAIL_ADOPTED` tip）：输入带该 PNG 则透传进产物（`model_thumbnail`
+  如实上报，不再恒空串），缺失则 `PLATE_THUMBNAIL_MISSING` exit 6 拒收；
+  合成盘无任何可打印实例时豁免（走既有 `PLATELESS_NO_PRINTABLE_INSTANCES`
+  专属归因）。
+- 缩略图门中止的运行里，`plates[]` 只为被拒盘造 `success=false` 占位记录，
+  合规但未轮到切片的盘没有记录，`plate_count` 因此等于被拒盘数：3 盘全被
+  拒报 3，只有 1 盘合规时比声明盘数少 1（rc=0 的运行里空盘同样不计入：
+  3 盘工程含 1 空盘报 2）。下游勿用 `plate_count` 反推工程盘数或门的判定。
+- 缩略图前校验的空盘豁免与 `EMPTY_PLATE` 同判空信号（重建后
+  `collect_plate_instance_ids`）：空盘可无缩略图。门只查 `thumbnail_file`
+  （声明或约定名采纳）+ 镜像文件实存，不查 PNG 可解码性——这与产物严格
+  等价：导出器写 `thumbnail_file`
+  字段与拷贝 PNG 文件用的是同一条件（fork `bbs_3mf.cpp` `_save_model_to_file`
+  的文件拷贝分支与 `<plate>` 块的 else-if 属性分支）。实测（2026-12-04，
+  `thumbnail_short_png` fixture，3 字节 PNG）：解码被跳过、rc=0、产物含
+  字段与文件。
 - `support_free` / `mixed_filament_used` / `resources_version` 均为
   **可选字段，缺席 = 未知**（各自输出条件见上文结构定义），下游禁止按
   "缺省即 false / 空串"读取。`support_free` 取反极性（2026-10-10 由

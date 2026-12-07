@@ -100,6 +100,16 @@ bool SliceEngine::run()
             // by the XY intersection test.
             rebuild_plate_membership();
 
+            // Station thumbnail gate (blocking); contract in the header.
+            // NOTE: placed after rebuild_plate_membership — the empty-plate
+            // exemption reads post-rebuild membership — and before
+            // run_geometry_prefix so a rejection skips all geometry work.
+            if (!validate_plate_thumbnails())
+            {
+                build_statistics();
+                return false;
+            }
+
             // Geometry half (defect checks + Z-bake + arrange order + extruder
             // params), shared with run_geometry_preprocess_only().
             run_geometry_prefix();

@@ -445,3 +445,64 @@ TEST_CASE("CLI: json stats file written on early failure; bare -j pre-fills (P-2
     rm(cli_capture_path());
     boost::filesystem::remove_all(empty_res, ec);
 }
+
+// ============================================================================
+// Station thumbnail gate logging (2026-12-07). validate_plate_thumbnails
+// writes one error line per rejected plate. The aggregate error_message that
+// set_error() logs at exit carries only the FIRST rejected plate, so a
+// multi-plate rejection used to look like a single-plate one in the log
+// (Downloads batch 2026-12-04: Oilzum logged one line for 21 rejected
+// plates). The in-process e2e tests see console logging only, so the log
+// file contract is pinned here at the CLI layer.
+// ============================================================================
+namespace {
+
+size_t count_occurrences(const std::string& text, const std::string& needle)
+{
+    size_t n = 0;
+    for (size_t pos = text.find(needle); pos != std::string::npos;
+         pos = text.find(needle, pos + needle.size()))
+        ++n;
+    return n;
+}
+
+// Copy src to dst without its two plate PNG members: both plates keep their
+// thumbnail_file declarations, so both fail the gate on the file half.
+void craft_declared_but_absent(const std::string& src, const std::string& dst)
+{
+    rm(dst);
+    const std::string cmd =
+        "python3 -c \"import zipfile;"
+        "zin=zipfile.ZipFile('" + src + "');"
+        "o=zipfile.ZipFile('" + dst + "','w',zipfile.ZIP_DEFLATED);"
+        "[o.writestr(i.filename,zin.read(i.filename)) for i in zin.infolist() "
+        "if i.filename not in ('Metadata/plate_1.png','Metadata/plate_2.png')];o.close()\"";
+    REQUIRE(std::system(cmd.c_str()) == 0);
+}
+
+} // namespace
+
+TEST_CASE("CLI: thumbnail gate logs one error line per rejected plate", "[integration][cli][thumbnail]")
+{
+    const std::string base = testutil::tmp_base("cli_thumb_log");
+    const std::string variant = base + "_src.3mf";
+    rm(base + ".log");
+    rm(base + ".json");
+    craft_declared_but_absent(std::string(ORCA_TEST_FIXTURE_DIR) + "/mixed_filament_two_plate.3mf", variant);
+
+    CliResult r = run_cli(std::string("\"") + variant + "\" -r \"" + ORCA_TEST_RESOURCES_ROOT + "\" -o " + base);
+    INFO(r.out);
+    REQUIRE(r.exited);
+    REQUIRE(r.exit_code == 6);
+
+    const std::string log = read_file(base + ".log");
+    // Exactly one line per rejected plate, and no duplicate for either.
+    REQUIRE(count_occurrences(log, "PLATE_THUMBNAIL_MISSING: plate 1:") == 1);
+    REQUIRE(count_occurrences(log, "PLATE_THUMBNAIL_MISSING: plate 2:") == 1);
+    REQUIRE(count_occurrences(log, "PLATE_THUMBNAIL_MISSING:") == 2);
+
+    rm(variant);
+    rm(base + ".log");
+    rm(base + ".json");
+    rm(cli_capture_path());
+}

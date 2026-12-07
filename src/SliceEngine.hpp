@@ -394,6 +394,19 @@ private:
     // Checks plate data integrity and ensures required config keys are present.
     bool validate_input();
 
+    // Station plate-thumbnail gate: every non-empty plate must hold a main
+    // thumbnail_file (declared in its <plate> block, or adopted from the
+    // conventional Metadata/plate_N.png by read_3mf_model) and the mirrored
+    // PNG must exist; otherwise rc=6 with one PLATE_THUMBNAIL_MISSING error
+    // and one error log line per plate. Why the audit sits on the input, and
+    // the transit chain it mirrors, are documented in SliceEngineLoad.cpp.
+    // Empty plates (the same collect_plate_instance_ids signal that makes
+    // process_plate skip with EMPTY_PLATE) are exempt.
+    // NOTE: run-once from run() only (analysis entry points produce no
+    // deliverable), after rebuild_plate_membership — the empty-plate
+    // exemption reads post-rebuild membership — and before run_geometry_prefix.
+    bool validate_plate_thumbnails();
+
     // Relocate each object's Z information from instance space into mesh-vertex
     // space so it survives libslic3r's Print::apply (which discards instance Z).
     // Also applies the desktop "intentional sinking" rule (single-part

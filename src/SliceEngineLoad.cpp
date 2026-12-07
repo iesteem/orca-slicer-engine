@@ -1,8 +1,9 @@
 // Part of the SliceEngine class, split from SliceEngine.cpp on 2026-11-13
 // (pure code move, no behavior change). Domain: input validation and 3MF
 // load-side stages: file/extension checks, the Model::read_from_file
-// invocation, layer-range sanitization, mixed-filament detection, and
-// config/printer-model validation.
+// invocation, conventional-name thumbnail adoption, layer-range
+// sanitization, mixed-filament detection, config/printer-model validation,
+// and the station plate-thumbnail gate.
 
 #include "SliceEngine.hpp"
 #include "ArchiveSafety.hpp"
@@ -217,6 +218,39 @@ bool SliceEngine::read_3mf_model()
         m_stats.issues.push_back(make_tip(-1, "PLATE_DATA_SYNTHESIZED",
                                            "The 3MF file contains no plate metadata; slicing it as a single plate "
                                            "containing all printable objects (desktop Orca behaviour)."));
+    }
+
+    // Conventional-name thumbnail adoption. The thumbnail transit is keyed on
+    // PlateData::thumbnail_file (the <plate> block's thumbnail_file
+    // declaration): the exporter writes the output declaration and copies the
+    // PNG only for a plate that has it, so a plate whose PNG sits in the
+    // archive undeclared contributes nothing to the delivered package. Real
+    // inputs reach that state: in the 2026-12-04 Downloads batch two
+    // re-packed projects (c5b82e05, Oilzum_5FT_Pump) carried
+    // Metadata/plate_N.png on 23 plates without a declaration, their
+    // model_settings.config rewritten in an XML style the slicer does not
+    // emit. Adopting the conventional name restores the transit and lets
+    // validate_plate_thumbnails see declaration + file; a plate with neither
+    // stays untouched and still fails the gate. The synthesized plate (no
+    // declaration by construction, plate_index 0) takes the same path.
+    // NOTE: the adopted path is engine-built, never read from the XML —
+    // keeping untrusted declaration text out of a filesystem path here.
+    for (PlateData* pd : m_plate_data)
+    {
+        if (!pd->thumbnail_file.empty())
+            continue;
+        boost::system::error_code ec;
+        const std::string conventional =
+            (boost::filesystem::path(m_model.get_backup_path())
+             / ("Metadata/plate_" + std::to_string(pd->plate_index + 1) + ".png")).string();
+        if (!boost::filesystem::exists(conventional, ec))
+            continue;
+        pd->thumbnail_file = conventional;
+        m_stats.issues.push_back(make_tip(
+            pd->plate_index, "PLATE_THUMBNAIL_ADOPTED",
+            "Plate " + std::to_string(pd->plate_index + 1) + " has no thumbnail_file declaration; "
+                "Metadata/plate_" + std::to_string(pd->plate_index + 1) +
+                ".png from the 3MF archive is used as its main thumbnail"));
     }
 
     m_stats.mixed_filament_used = detect_mixed_filament_usage();
@@ -485,3 +519,97 @@ bool SliceEngine::validate_input()
     return true;
 }
 
+// ============================================================================
+// Stage 2.5: Station plate-thumbnail audit (blocking, run() only)
+// ============================================================================
+
+bool SliceEngine::validate_plate_thumbnails()
+{
+    bool any_missing = false;
+    std::string first_missing_msg;
+
+    for (const PlateData* pd : m_plate_data)
+    {
+        // Empty-plate exemption: collect_plate_instance_ids is the same signal
+        // process_plate uses to emit EMPTY_PLATE and skip the plate, so
+        // "exempt here" is exactly "produces no gcode" — the station tolerates
+        // thumbnail-less empty plates, and a synthesized plate left empty
+        // (plateless, all printable=0) keeps its more specific
+        // PLATELESS_NO_PRINTABLE_INSTANCES attribution instead of this gate
+        // stealing it.
+        // NOTE: evaluate on post-rebuild membership: P-24 clears and rewrites
+        // obj_inst_map geometrically, so metadata emptiness can disagree with
+        // what actually slices (fixture slice_membership_rebuilt_2plate.3mf:
+        // both plates carry 0 metadata instances yet slice non-empty after
+        // the rebuild).
+        if (collect_plate_instance_ids(pd->plate_index).empty())
+            continue;
+
+        // Main thumbnail = PlateData::thumbnail_file, i.e. the <plate> block's
+        // thumbnail_file declaration (rewritten by the importer to the
+        // backup-path temp mirror of the archive entry) or the conventional
+        // name adopted in read_3mf_model. The mirror is 1:1 with the
+        // archive's Metadata/*.png entries (the importer extracts every such
+        // entry with m_uncomp_size > 0), so "non-empty AND file exists" is
+        // the exact input-side image of the station's declaration +
+        // file-existence audit; a declared but absent (or zero-byte) entry
+        // leaves no file and fails here. Only the main thumbnail is audited —
+        // no_light/top/pick are out of the station rule's scope. exists(ec)
+        // never throws, keeping the gate clean inside run()'s try block.
+        boost::system::error_code ec;
+        if (!pd->thumbnail_file.empty() && boost::filesystem::exists(pd->thumbnail_file, ec))
+            continue;
+
+        const int plate_id = pd->plate_index;
+        const std::string plate_no = std::to_string(plate_id + 1);
+        std::string msg;
+        std::string suggestion;
+        if (m_synthesized_single_plate)
+        {
+            msg = "The 3MF file contains no plate metadata and no Metadata/plate_1.png "
+                  "thumbnail for the synthesized single plate";
+            suggestion = "Re-export the project from the slicer so it carries "
+                         "Metadata/plate_1.png, then re-upload";
+        }
+        else if (pd->thumbnail_file.empty())
+        {
+            // read_3mf_model already tried the conventional name, so an empty
+            // declaration here means the archive holds no thumbnail for this
+            // plate under either name.
+            msg = "Plate " + plate_no + " has no plate thumbnail: the <plate> block does not "
+                  "declare thumbnail_file and Metadata/plate_" + plate_no +
+                  ".png is not in the 3MF archive";
+            suggestion = "Open each plate in the slicer so its thumbnail is generated, then "
+                         "re-export the project and re-upload";
+        }
+        else
+        {
+            msg = "Plate " + plate_no + " declares thumbnail_file but that file is not in the "
+                  "3MF archive";
+            suggestion = "Re-export the project from the slicer so the declared thumbnail is "
+                         "packed with it, then re-upload";
+        }
+        // One error line per rejected plate. The aggregate error_message that
+        // set_error() logs at exit carries only the FIRST rejected plate, so
+        // before this line a multi-plate rejection was under-reported in the
+        // log (Downloads batch 2026-12-04: Oilzum logged one line for 21
+        // rejected plates). The two message halves name different repairs,
+        // so they must stay distinguishable in both the log and the JSON.
+        BOOST_LOG_TRIVIAL(error) << "PLATE_THUMBNAIL_MISSING: plate " << plate_no << ": " << msg;
+        m_stats.issues.push_back(make_error(plate_id, "PLATE_THUMBNAIL_MISSING", msg, "", suggestion));
+        if (first_missing_msg.empty())
+            first_missing_msg = msg;
+        any_missing = true;
+    }
+
+    if (any_missing)
+    {
+        // rc=6 (SLIC3R_ERR_PREPROCESS). Conditional error_message fill, same
+        // shape as the package_output failure site: never clobber an earlier,
+        // more specific message with this aggregate one.
+        mark_stage_failure(EXIT_PREPROCESS_ERROR);
+        if (m_stats.error_message.empty())
+            m_stats.error_message = first_missing_msg;
+    }
+    return !any_missing;
+}
