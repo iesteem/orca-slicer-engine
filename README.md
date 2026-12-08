@@ -24,19 +24,18 @@ orca-slice-engine（单一静态二进制，Linux）
 
 - CMake ≥ 3.13
 - **Linux** 上的 C11 + C++17 工具链（GCC 或 Clang）
-- 一份完整构建好的 **OrcaSlicer** 源码树（`ORCA_ROOT`）。本项目并不自带
-  （vendor）libslic3r，而是链接从 OrcaSlicer 构建产物中提取的 `libslic3r.a`
-  及其他静态库；预设目录 `resources/` 同样取自该源码树。
+- 一份完整构建好的 **Snapmaker Orca** 源码树（`ORCA_ROOT`）。本项目并不自带
+  （vendor）libslic3r，而是链接从 Snapmaker Orca 构建产物中提取的 `libslic3r.a`
+  及其他静态库；预设目录 `resources/` 改为从子模块获取。
 
 ## 获取静态库
 
-`scripts/gen_static_libs.sh` 会检查一份现成的 OrcaSlicer 构建，并生成
+`scripts/gen_static_libs.sh` 会检查一份现成的 Snapmaker Orca 构建，并生成
 `cmake/StaticConfig.cmake`；该文件定义了权威的库列表（`ORCA_STATIC_LIBS`）、
-头文件包含目录（`ORCA_STATIC_INCLUDES`）与编译宏定义
-（`ORCA_STATIC_DEFINES`）：
+头文件包含目录（`ORCA_STATIC_INCLUDES`）与编译宏定义（`ORCA_STATIC_DEFINES`）：
 
 ```bash
-ORCA_ROOT=/path/to/OrcaSlicer scripts/gen_static_libs.sh
+ORCA_ROOT=/path/to/snapmaker-orca scripts/gen_static_libs.sh
 ```
 
 你还需要预设 `resources/` 目录在运行时可用（通过 `ORCA_RESOURCES` 或
@@ -52,8 +51,8 @@ git clone https://github.com/iesteem/orca-slice-engine.git
 cd orca-slice-engine
 git submodule update --init
 
-# 1. 从构建好的 OrcaSlicer 源码树生成 cmake/StaticConfig.cmake
-ORCA_ROOT=/path/to/OrcaSlicer scripts/gen_static_libs.sh
+# 1. 从构建好的 Snapmaker Orca 源码树生成 cmake/StaticConfig.cmake
+ORCA_ROOT=/path/to/snapmaker-orca scripts/gen_static_libs.sh
 
 # 2. 配置并构建单一静态二进制
 cmake -S . -B build-static -DORCA_STATIC=ON -DCMAKE_BUILD_TYPE=Release
@@ -112,9 +111,9 @@ orca-slice-engine <input.3mf> [选项]
   -h, --help            显示此帮助
 ```
 
-## OrcaSlicer 变更时的更新
+## Snapmaker Orca 变更时的更新
 
-本项目对 libslic3r 是**静态链接**，因此任何 OrcaSlicer 变更都需要重新
+本项目对 libslic3r 是**静态链接**，因此任何 Snapmaker Orca 变更都需要重新
 生成静态库配置并从源码重建——不存在可在运行时“替换”的 DLL：
 
 ```
@@ -124,7 +123,7 @@ orca-slice-engine <input.3mf> [选项]
 ├────────────────────────────────────────────┤
 │  slic3r_c_api.h（ABI 边界）                │  ← 若稳定则无需重编译
 ├────────────────────────────────────────────┤
-│  libslic3r.a + CGAL + OCCT + Boost（静态） │  ← 从 OrcaSlicer 提取
+│  libslic3r.a + CGAL + OCCT + Boost（静态） │  ← 从 Snapmaker Orca 提取
 └────────────────────────────────────────────┘
 ```
 
@@ -140,8 +139,8 @@ orca-slice-engine <input.3mf> [选项]
 ### 更新流程
 
 ```
-1. 重建 OrcaSlicer → 得到新的 libslic3r.a 及依赖
-2. ORCA_ROOT=<新的 OrcaSlicer> scripts/gen_static_libs.sh
+1. 重建 Snapmaker Orca → 得到新的 libslic3r.a 及依赖
+2. ORCA_ROOT=<新的 snapmaker-orca 路径> scripts/gen_static_libs.sh
 3. cmake --build build-static -j
 4. slic3r_c_api.h 是否有变更？
    - 有 → 将新头文件复制到 src/ 并重建
