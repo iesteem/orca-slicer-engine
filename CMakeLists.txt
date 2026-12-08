@@ -44,11 +44,11 @@ endfunction()
 #   standard system runtime stays dynamic (libstdc++/libc/... per readelf -d).
 #
 #   The authoritative library list / include dirs / defines are extracted from
-#   an existing OrcaSlicer build by scripts/gen_static_libs.sh into
-#   cmake/StaticConfig.cmake. Regenerate that file whenever OrcaSlicer is rebuilt.
+#   an existing Snapmaker Orca build by scripts/gen_static_libs.sh into
+#   cmake/StaticConfig.cmake. Regenerate that file whenever Snapmaker Orca is rebuilt.
 #
 #   Usage:
-#     ORCA_ROOT=/path/to/OrcaSlicer scripts/gen_static_libs.sh
+#     ORCA_ROOT=/path/to/snapmaker-orca scripts/gen_static_libs.sh
 #     cmake -S . -B build-static -DORCA_STATIC=ON
 #     cmake --build build-static -j 2
 # ==================================================================
@@ -57,7 +57,7 @@ if(ORCA_STATIC)
     if(NOT EXISTS "${_static_cfg}")
         message(FATAL_ERROR
             "ORCA_STATIC=ON but ${_static_cfg} is missing.\n"
-            "Run: ORCA_ROOT=<OrcaSlicer path> scripts/gen_static_libs.sh")
+            "Run: ORCA_ROOT=<snapmaker-orca path> scripts/gen_static_libs.sh")
     endif()
     include("${_static_cfg}")  # defines ORCA_STATIC_LIBS / ORCA_STATIC_INCLUDES / ORCA_STATIC_DEFINES
 
