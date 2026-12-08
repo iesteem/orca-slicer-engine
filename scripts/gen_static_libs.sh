@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 #
-# gen_static_libs.sh — 从 OrcaSlicer 的 build.ninja 提取 libslic3r 静态链接清单,
+# gen_static_libs.sh — 从 Snapmaker Orca 的 build.ninja 提取 libslic3r 静态链接清单,
 # 生成 cmake/StaticConfig.cmake(定义 ORCA_STATIC_LIBS),供 ORCA_STATIC 构建模式使用。
 #
-# 权威来源:OrcaSlicer build-engine 已成功链接出的 `src/snapmaker-orca` 可执行文件。
+# 权威来源:Snapmaker Orca build-engine 已成功链接出的 `src/snapmaker-orca` 可执行文件。
 # 它的 LINK_LIBRARIES 是「libslic3r + 全部依赖」的拓扑有序、已验证清单。
 # 我们原样复用该顺序(含其中故意的重复,用于解决静态库循环依赖)。
 #
 # 用法:
-#   ORCA_ROOT=/path/to/OrcaSlicer scripts/gen_static_libs.sh
+#   ORCA_ROOT=/path/to/snapmaker-orca scripts/gen_static_libs.sh
 # 或:
-#   scripts/gen_static_libs.sh /path/to/OrcaSlicer
+#   scripts/gen_static_libs.sh /path/to/snapmaker-orca
 #
 set -euo pipefail
 
 ORCA_ROOT="${1:-${ORCA_ROOT:-}}"
 if [ -z "$ORCA_ROOT" ]; then
-    echo "ERROR: 需指定 OrcaSlicer 根目录。用法: ORCA_ROOT=<path> $0  (或作为第一个参数)" >&2
+    echo "ERROR: 需指定 Snapmaker Orca 根目录。用法: ORCA_ROOT=<path> $0  (或作为第一个参数)" >&2
     exit 1
 fi
 
@@ -25,7 +25,7 @@ BUILD_DIR="$ORCA_ROOT/build-engine"
 NINJA="$BUILD_DIR/build.ninja"
 
 if [ ! -f "$NINJA" ]; then
-    echo "ERROR: 找不到 $NINJA。请先在 OrcaSlicer 完成 build-engine 构建。" >&2
+    echo "ERROR: 找不到 $NINJA。请先在 Snapmaker Orca 完成 build-engine 构建。" >&2
     exit 1
 fi
 
