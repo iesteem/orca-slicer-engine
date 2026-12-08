@@ -27,9 +27,10 @@ Snapmaker Orca **行为一致**的结果，而不是重新发明一个切片器�
 
 | 决策 | 内容 | 状态 |
 |---|---|---|
-| all-or-nothing 打包 | 任一盘失败则不产出 gcode.3mf（即使 10/11 盘成功） | 用户确认保持现状（SliceEngineOutput.cpp finalize_output） |
-| 单一构建模式 | 仅 ORCA_STATIC，静态链接全部依赖 | 
+| all-or-nothing 打包 | 任一盘失败则不产出 gcode.3mf（即使 10/11 盘成功） | 用户确认保持现状（`SliceEngineOutput.cpp` finalize_output） |
+| 单一构建模式 | 仅 ORCA_STATIC，静态链接全部依赖 | — |
 | C ABI 边界 | 8 个纯 C 导出，零 C++ 类型泄漏 | 设计约束 |
+| 对外契约稳定性 | 已发布的 JSON 报告字段名与语义构成兼容性承诺；破坏性变更必须经版本号 + 弃用期 + 变更记录 | 字段清单以 `docs/requirements/json-output.md` 为单一真源 |
 
 ## 文档体系（灵魂层）
 
