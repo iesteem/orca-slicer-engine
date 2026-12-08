@@ -5,16 +5,15 @@
 
 ## 存在理由
 
-orca-slice-engine 是 OrcaSlicer 的 **headless 切片引擎**：吃 3MF，吐 gcode /
-gcode.3mf + JSON 报告，无 GUI。它存在的目的是让云端批量切片获得与桌面版
-OrcaSlicer **行为一致**的结果，而不是重新发明一个切片器。
+orca-slice-engine 是 Snapmaker Orca 的 **headless 切片引擎**：吃 3MF，吐 gcode.3mf + JSON 报告 + log 文件，无 GUI。它存在的目的是让云端切片获得与桌面版
+Snapmaker Orca **行为一致**的结果，而不是重新发明一个切片器。
 
 ## 权威关系
 
-- **桌面版 OrcaSlicer 是行为准绳。** 当引擎与桌面版行为不一致时，除非有
+- **桌面版 Snapmaker Orca 是行为准绳。** 当引擎与桌面版行为不一致时，除非有
   明确记录的偏离决策，否则一律视为引擎的 bug，以对齐桌面版为修复方向。
-  对齐基准版本随行为判例记录（docs/precedents/，当前锚定 2.3.5-base）。
-- 上游 libslic3r / OrcaSlicer 的 bug 属于外部沉疴：记录于判例库，不盲目
+  对齐基准版本随行为判例记录（docs/precedents/）。
+- 上游 libslic3r / Snapmaker Orca 的 bug 属于外部沉疴：记录于判例库，不盲目
   在引擎侧"修补"，除非有绕过方案且记录了根因。
 
 ## 边界（不做什么）
@@ -29,7 +28,6 @@ OrcaSlicer **行为一致**的结果，而不是重新发明一个切片器。
 | 决策 | 内容 | 状态 |
 |---|---|---|
 | all-or-nothing 打包 | 任一盘失败则不产出 gcode.3mf（即使 10/11 盘成功） | 用户确认保持现状（SliceEngineOutput.cpp finalize_output） |
-| JSON 输出契约 | `plates[].filaments[].id`（非 `filament_id`）|
 | 单一构建模式 | 仅 ORCA_STATIC，静态链接全部依赖 | 
 | C ABI 边界 | 8 个纯 C 导出，零 C++ 类型泄漏 | 设计约束 |
 
