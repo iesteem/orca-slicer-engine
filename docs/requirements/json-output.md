@@ -8,7 +8,9 @@
 ## 输出位置
 
 - stdout：包裹在 `=== SLICE STATISTICS (JSON) ===` / `=== END STATISTICS ===` 之间
-- 文件：`-j`/`--json` 指定路径（写入失败仅 warning，不影响退出码）。
+- 文件：`-j`/`--json` 指定路径（经 C API `ensure_extension` 补全：不带
+  `.json` 扩展名即**追加**而非替换——传 `foo` 落盘 `foo.json`，传
+  `report.txt` 落盘 `report.txt.json`；写入失败仅 warning，不影响退出码）。
   **显式路径无条件写**（P-28，2026-10-19）：调用方给了 json_output_path
   （CLI 显式 `-j`、裸 `-j` 预填、或不传 `-j` 时 main.c 的 `<output>.json`
   预填）即落盘——**含引擎执行过的早期失败出口**（rc=3/6 等，此时引擎尚
@@ -34,7 +36,8 @@
 ## 数值精度
 
 所有数值字段经 `round2`（四舍五入 2 位小数；非有限值 → 0.0）。
-`print_time_formatted` 为 `HHhMMm` / `MMmSSs` 风格（format_time_hhmmss）。
+`print_time_formatted` 为 `HH:MM:SS` 冒号零填充风格（format_time_hhmmss，
+非有限/负值 → `"00:00:00"`）。
 
 ## 顶层结构
 
@@ -60,7 +63,7 @@
                                       // 超集，plate issue 经 assemble_plate_stats 汇入；
                                       // 再走 plates[] 会把 orphan issue 重复计入）。
                                       // 不变式：success ⟺ exit_code==0 ⟺ error_code==""
-  "engine_version": "2.2.0",          // = ENGINE_VERSION（CMake 唯一来源）
+  "engine_version": "2.2.1",          // = ENGINE_VERSION（CMake 唯一来源，示例值随版本走）
   "resources_version": "02.03.03.03", // 可选；<resources>/profiles/Snapmaker.json 的
                                       // "version" 原样回显（不走 Semver，保留补零）。
                                       // 报告时读取，成功与失败出口均在场；
@@ -77,7 +80,7 @@
 {
   "output_file": "path",              // 失败时为 ""；成功时为输出路径
   "print_time_seconds": 1234.56,
-  "print_time_formatted": "20h34m",
+  "print_time_formatted": "00:20:34",
   "total_weight_g": 12.34,
   "total_length_mm": 12345.67,        // mm（内部按 m 累计 ×1000）
   "plate_count": 3,                   // stats.plates.size()，含失败盘
@@ -127,7 +130,7 @@
   "issues": [ ... ],                  // 仅非空时输出该键（可选）
   // ---- 以下字段仅 success=true 时输出 ----
   "print_time_seconds": 1234.56,
-  "print_time_formatted": "20h34m",
+  "print_time_formatted": "00:20:34",
   "total_weight_g": 5.92,
   "filaments": [
     { "id": 1, "type": "PLA", "volume_type": "standard", "is_support": false, "color": "#FFFFFF", "used_g": 5.92, "used_mm": 1966.7 }
@@ -157,6 +160,9 @@
 
 | 版本 | 变更 |
 |---|---|
+| 2.2.2 (2026-12-08 勘误) | **文档勘误（字段行为零变更）**：数值精度节的 `print_time_formatted` 格式描述与两处示例值，自文档诞生（e4be719，2026-09-11）起误写为 `HHhMMm` / `MMmSSs` 风格；实现（Utils.cpp `format_time_hhmmss`，自仓库 init 起未变）恒输出 `HH:MM:SS` 冒号零填充（非有限/负值 → `"00:00:00"`）。已发布各版本该字段实际输出从未偏离实现，故修文档而非代码——改实现才构成破坏性变更。示例值同步修正：`1234.56` 秒 → `"00:20:34"`（原 `"20h34m"` 与 `print_time_seconds` 亦不自洽） |
+| 2.2.2 (2026-12-07 追加) | **引擎日志盘号统一 1 起始（日志格式变更，JSON 字段零变更）**：引擎自有日志行此前对同一个盘混用两种基准（`Starting slicing for plate 0` 紧跟 `Slicing completed for plate 1`），现一律经 `plate_number()` 换算为 1 起始，与 `plate_id` 同值；临时文件名 `plate_<内部下标>.gcode` 与 fork 自打行不在此列。平台负责人 2026-12-07 确认无程序解析日志盘号。详见“编号约定” |
+| 2.2.2 (2026-12-04 新增，12-07 修订) | **模型站缩略图前校验（阻断）**：站点审核交付物时要求每个盘的 `<plate>` 块有 `thumbnail_file` 字段且 Metadata 下缩略图文件实存（空盘豁免）。引擎不渲染缩略图、产物缩略图全由输入透传，故在输入侧镜像同一条件、在切片前设卡。①**约定名采纳**：`<plate>` 块未声明 `thumbnail_file` 而归档内有 `Metadata/plate_N.png`（合成盘为 `plate_1.png`）时采纳之并透传进产物，逐盘发 tip 级 `PLATE_THUMBNAIL_ADOPTED` 备查。②非空盘采纳后仍无缩略图 → error 级 `PLATE_THUMBNAIL_MISSING`（逐盘、plate_id 归属、→ exit 6），消息区分“声明了但归档内无该文件”与“既无声明也无约定名 PNG”两种缺失（修复方式不同），日志每盘一行；空盘豁免（判空信号与 EMPTY_PLATE 同源，取重建后归属）。配套：合成盘缩略图与 `model_thumbnail` 如实上报（此前恒空串）。`gcode_file` 不参与判定。被门中止的运行里 `plates[]` 只含被拒盘占位（见已知语义注意点）。同码行见 exit-codes.md |
 | 2.2.1 (2026-11-11 追加) | **入参（破坏性，A3）**：C API params_json `"plate_id"` 仅接受 `0`（全切）；`> 0` 显式拒绝（SLIC3R_ERR_ARGS，消息含 "removed"/"all plates"，镜像 CLI `-p` 拒绝措辞）。盘选择在所有入口移除（引擎 single_plate 机制删除、`PLATE_NOT_FOUND` issue code 不再可达），引擎恒全切。输出侧不受影响（`plates[].plate_id` / `issues[].plate_id` 为输出字段，照旧）。调用方通报由平台侧执行 |
 | 2.2.1 (2026-11-11 追加) | **`TOOLPATH_OUTSIDE` 的 `object_name` 从恒空串改为归因越界源**：`"wipe_tower"`（erWipeTower 角色走，gcode 文本段名 "Prime tower"）或最近对象包围盒归因出的对象名，多源逗号连接；空串=无法归因（bed_exclude_area 触发等）。message 同步个性化（`Toolpaths of "X" extend...`）。**每盘仍恒一条 issue**（error_code 聚合按条数计数不变） |
 | 2.2.1 (2026-11-11 追加) | **`TOOL_HEIGHT_OUTSIDE` 的 `object_name` 从恒空串改为归因超高源**：与 TOOLPATH_OUTSIDE 同核（`"wipe_tower"` 或最近对象名，多源逗号连接，归因只喂超高**挤出** move）；空串=违规仅由 travel/z-hop 或自定义 G-code（erCustom）承载。message 同步个性化（`G-code paths of "X" go beyond...`）。z_height 仍报实测 max_z。每盘恒一条 issue 不变。可达面注：模型超高主路径已被预处理 `BUILD_VOLUME_TOO_HIGH`（带名、阻断）覆盖，本条现实触发源以自定义 G-code 为主（Case 37 fixture 即此构造） |
@@ -168,8 +174,6 @@
 | 2.2.0 (2026-10-19 追加 P-28) | **文件通道**：显式 json_output_path 无条件落盘（含 rc=3/6 早期失败；CLI 因 main.c 预填而恒落盘）；2026-10-13 防垃圾文件决策收窄至"未传路径的 C API 直调方失败运行"。裸 `-j` 对齐为预填 `<output>.json`（原发空路径=只打印不落盘，与帮助文本矛盾）。报告字段与不变式不变 |
 | 2.2.0 (2026-10-19 追加) | 顶层新增 `exit_code`（int，恒输出：进程/C API 返回码原样镜像，棘轮语义勿从 issues 反推，值域 {0,3,4,5,6,7}，rc=1/99 无报告）与 `error_message`（string，恒输出：成功为空串、失败为人类可读摘要、与 slic3r_get_error 同串）。不变式 success ⟺ exit_code==0 ⟺ error_message==""。同时关闭 empty-plate-zero-product-rc.md 遗留项 2（"error_message 不进 JSON"） |
 | 2.2.0 (2026-10-10) | 顶层新增可选 `resources_version`（vendor profile 版本原样回显，缺席=未知）；`print_info_total` 新增可选 `support_free`（gcode 实际层：true=零支撑挤出，仅整体 success 时输出）与 `mixed_filament_used`（plates[] 非空即输出，输入文件属性）；`plates[]` success 组新增 `support_free`（同 gcode 实际层语义）。三者缺席一律=未知，非 false/空串；support_free 缺席坍缩在保守侧（"有支撑"）。同版 issue 码新增见 exit-codes.md（NO_PLATES_PRODUCED、PLATE_MEMBERSHIP_REBUILT、INSTANCE_NOT_ON_ANY_PLATE） |
-| 2.2.2 (2026-12-07 追加) | **引擎日志盘号统一 1 起始（日志格式变更，JSON 字段零变更）**：引擎自有日志行此前对同一个盘混用两种基准（`Starting slicing for plate 0` 紧跟 `Slicing completed for plate 1`），现一律经 `plate_number()` 换算为 1 起始，与 `plate_id` 同值；临时文件名 `plate_<内部下标>.gcode` 与 fork 自打行不在此列。平台负责人 2026-12-07 确认无程序解析日志盘号。详见“编号约定” |
-| 2.2.2 (2026-12-04 新增，12-07 修订) | **模型站缩略图前校验（阻断）**：站点审核交付物时要求每个盘的 `<plate>` 块有 `thumbnail_file` 字段且 Metadata 下缩略图文件实存（空盘豁免）。引擎不渲染缩略图、产物缩略图全由输入透传，故在输入侧镜像同一条件、在切片前设卡。①**约定名采纳**：`<plate>` 块未声明 `thumbnail_file` 而归档内有 `Metadata/plate_N.png`（合成盘为 `plate_1.png`）时采纳之并透传进产物，逐盘发 tip 级 `PLATE_THUMBNAIL_ADOPTED` 备查。②非空盘采纳后仍无缩略图 → error 级 `PLATE_THUMBNAIL_MISSING`（逐盘、plate_id 归属、→ exit 6），消息区分“声明了但归档内无该文件”与“既无声明也无约定名 PNG”两种缺失（修复方式不同），日志每盘一行；空盘豁免（判空信号与 EMPTY_PLATE 同源，取重建后归属）。配套：合成盘缩略图与 `model_thumbnail` 如实上报（此前恒空串）。`gcode_file` 不参与判定。被门中止的运行里 `plates[]` 只含被拒盘占位（见已知语义注意点）。同码行见 exit-codes.md |
 | v02.01.07 (2026-09-24) | 无 plate 元数据 3MF 合成单盘：`issues[]` 新增 tip 级 `PLATE_DATA_SYNTHESIZED`；此类文件 plates[] 首次可含成功盘（plate_id=1、无 model_thumbnail） |
 | v02.01.10 (2026-06-11) | `plates[].filaments[].filament_id` → `id`。libslic3r 内部 `FilamentInfo::filament_id` 不变 |
 
@@ -215,10 +219,12 @@
   无需 contains() 判断。**文件通道**缺席（无 JSON 文件）只发生在：rc=1
   （参数错，含 CLI 侧）、rc=99（异常逃逸），或"未传 json_output_path 的
   C API 直调方 + 失败运行"（P-28 收窄后的 2026-10-13 防垃圾文件决策）；
-  CLI 传了路径（含预填）则任何引擎执行过的失败都落盘。文件缺席时
-  stats_out（C API 进程内）通常仍有完整报告——缺席 = 该通道无报告，
-  应回退读进程返回码与 `slic3r_get_error`，**不得**当作 exit_code=1/99
-  或空 error_code 解析。
+  CLI 传了路径（含预填）则任何引擎执行过的失败都落盘。文件缺席 ≠
+  无报告：引擎执行过的每个出口（含失败运行）完整报告都在进程内——
+  `slic3r_get_last_stats`（两调用取数器，2026-11-06）随时可取，
+  `slic3r_slice` 调用时传入的 `stats_out` 缓冲同源带回。仅 rc=1/99
+  连进程内报告也没有——此时回退读进程返回码与 `slic3r_get_error`，
+  **不得**当作 exit_code=1/99 或空 error_code 解析。
 - `support_free` 判定源是 **gcode 实际层**（同日二次修订）：per-plate
   支撑挤出体积（`GCodeProcessor support_volumes_per_extruder`，
   erSupportMaterial/Interface/Transition 三角色，普通/树/筏全覆盖）>0
